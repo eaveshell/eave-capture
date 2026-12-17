@@ -5,3 +5,23 @@ description = "Screen capture for eave-capture: screenshots and recordings of Wa
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+# The memfd that shared-memory buffers live in. Already in the build through wayland-backend.
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+# Each capture runs on the blocking pool. The bar's runtime, already in the build through iced.
+tokio = { version = "1", default-features = false, features = ["rt"] }
+# Talks to the compositor, on a connection of our own. The same versions as the bar's, so it
+# builds one; the bar picks the backend.
+wayland-client = { version = "0.31", default-features = false }
+# ext-image-copy-capture and its output sources (staging), and xdg-output for where each output
+# sits (unstable).
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"] }
+# wlr-screencopy, for compositors without ext-image-copy-capture.
+wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
+
+[dev-dependencies]
+# The monitors the live test expects a shot of.
+eave-hyprland.workspace = true
+# Runs the live test.
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
