@@ -1,0 +1,7 @@
+[package]
+name = "eave-grab"
+version = "0.1.0"
+description = "Screen capture for eave-capture: screenshots and recordings of Wayland outputs"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true

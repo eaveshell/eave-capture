@@ -1,0 +1,19 @@
+[package]
+name = "eave-capture"
+version = "0.1.0"
+description = "Screenshots and screen recording for eave"
+# Compiled into a bar by eave-build, from git.
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The Widget trait and the item.
+eave-api.workspace = true
+# Reads the widget's config entry.
+serde.workspace = true
+
+[dev-dependencies]
+# Parses config entries in tests.
+toml.workspace = true
