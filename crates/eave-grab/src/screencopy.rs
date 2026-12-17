@@ -2,9 +2,12 @@
 //! where that's missing. Blocking, on a connection of its own that closes when it returns.
 
 use std::fs::File;
+use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::MemfdFlags;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -12,6 +15,7 @@ use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::backend::WaylandError;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
@@ -34,7 +38,12 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Z
 use crate::image::{FORMATS, Format, Image, Transform, upright};
 use crate::{Error, Shot};
 
-/// A shot of every output that has a name, `pointer` painting the pointer in.
+/// How long the compositor has to send every output, after which the ones still missing count as
+/// failed.
+const DEADLINE: Duration = Duration::from_secs(3);
+
+/// A shot of every output that has a name, `pointer` painting the pointer in: the ones that came,
+/// as [`gather`] says.
 pub(crate) fn outputs(pointer: bool) -> Result<Vec<Shot>, Error> {
     let connection = Connection::connect_to_env().map_err(wayland)?;
     let (globals, mut queue) = registry_queue_init::<State>(&connection).map_err(wayland)?;
@@ -96,35 +105,106 @@ pub(crate) fn outputs(pointer: bool) -> Result<Vec<Shot>, Error> {
             _ => unreachable!("one of them is there"),
         }
     }
-    while state
-        .outputs
-        .iter()
-        .any(|output| output.name.is_some() && output.image.is_none())
-    {
-        queue.blocking_dispatch(&mut state).map_err(wayland)?;
+    let deadline = Instant::now() + DEADLINE;
+    while state.outputs.iter().any(Output::waiting) {
+        queue.dispatch_pending(&mut state).map_err(wayland)?;
+        queue.flush().map_err(wayland)?;
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        if !state.outputs.iter().any(Output::waiting) {
+            break;
+        }
+        // blocking_dispatch would wait for ever on an output the compositor never sends: poll
+        // the connection ourselves, up to the deadline.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let timeout = Timespec {
+            tv_sec: left.as_secs() as _,
+            tv_nsec: left.subsec_nanos() as _,
+        };
+        let mut fds = [PollFd::from_borrowed_fd(
+            guard.connection_fd(),
+            PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+            Ok(_) => match guard.read() {
+                Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => {
+                    result.map_err(wayland)?;
+                }
+            },
+            Err(error) => return Err(wayland(error)),
+        }
     }
 
-    state
-        .outputs
-        .into_iter()
-        .filter_map(|output| {
-            let name = output.name?;
-            Some(output.image?.map(|image| {
-                // How many pixels a logical one is, or wl_output's whole number without xdg-output.
-                let scale = match output.logical_width {
-                    0 => output.scale as f32,
-                    width => image.width as f32 / width as f32,
-                };
-                Shot {
-                    output: name,
-                    x: output.x,
-                    y: output.y,
-                    scale,
-                    image,
-                }
-            }))
-        })
-        .collect()
+    gather(
+        state
+            .outputs
+            .into_iter()
+            .filter_map(|output| {
+                let name = output.name?;
+                let shot = output.image.map(|image| {
+                    image.map(|image| {
+                        // How many pixels a logical one is, or wl_output's whole number without
+                        // xdg-output.
+                        let scale = match output.logical_width {
+                            0 => output.scale as f32,
+                            width => image.width as f32 / width as f32,
+                        };
+                        Shot {
+                            output: name.clone(),
+                            x: output.x,
+                            y: output.y,
+                            scale,
+                            image,
+                        }
+                    })
+                });
+                Some((name, shot))
+            })
+            .collect(),
+    )
+}
+
+/// The shots that came, from each named output's capture: `None` if it was still waiting at the
+/// deadline. An error only if none came: the most telling one, [`Error::Denied`] (the user can do
+/// something about it) over [`Error::Wayland`] (says what went wrong) over [`Error::Unsupported`].
+fn gather(captures: Vec<(String, Option<Result<Shot, Error>>)>) -> Result<Vec<Shot>, Error> {
+    let mut shots = Vec::new();
+    let mut worst: Option<Error> = None;
+    for (name, capture) in captures {
+        let error = match capture {
+            Some(Ok(shot)) => {
+                shots.push(shot);
+                continue;
+            }
+            Some(Err(error)) => error,
+            None => Error::Wayland(format!(
+                "no picture of {name} came in {}s",
+                DEADLINE.as_secs()
+            )),
+        };
+        let telling = |error: &Error| match error {
+            Error::Unsupported => 0,
+            Error::Wayland(_) => 1,
+            Error::Denied => 2,
+        };
+        if worst
+            .as_ref()
+            .is_none_or(|worst| telling(&error) > telling(worst))
+        {
+            worst = Some(error);
+        }
+    }
+    match worst {
+        Some(error) if shots.is_empty() => Err(error),
+        None if shots.is_empty() => Err(Error::Wayland("there are no outputs to capture".into())),
+        _ => Ok(shots),
+    }
 }
 
 fn wayland(error: impl std::fmt::Display) -> Error {
@@ -143,6 +223,8 @@ struct Output {
     /// Where it sits, in logical pixels: xdg-output's, or wl_output's.
     x: i32,
     y: i32,
+    /// Whether `x` and `y` are xdg-output's, which wl_output's don't replace.
+    logical_position: bool,
     /// xdg-output's width in logical pixels; 0 without it.
     logical_width: i32,
     /// wl_output's whole-number scale.
@@ -169,6 +251,7 @@ impl Output {
             name: None,
             x: 0,
             y: 0,
+            logical_position: false,
             logical_width: 0,
             scale: 1,
             transform: Transform::Normal,
@@ -180,6 +263,11 @@ impl Output {
             buffer: None,
             image: None,
         }
+    }
+
+    /// Has a name, so a capture, that hasn't come yet.
+    fn waiting(&self) -> bool {
+        self.name.is_some() && self.image.is_none()
     }
 
     /// Takes `format` if it's one we read and preferred to the one we have.
@@ -295,7 +383,7 @@ impl Dispatch<WlOutput, usize> for State {
             wl_output::Event::Geometry {
                 x, y, transform, ..
             } => {
-                if output.logical_width == 0 {
+                if !output.logical_position {
                     (output.x, output.y) = (x, y);
                 }
                 if let WEnum::Value(transform) = transform {
@@ -320,7 +408,10 @@ impl Dispatch<ZxdgOutputV1, usize> for State {
     ) {
         let output = &mut state.outputs[index];
         match event {
-            zxdg_output_v1::Event::LogicalPosition { x, y } => (output.x, output.y) = (x, y),
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                (output.x, output.y) = (x, y);
+                output.logical_position = true;
+            }
             zxdg_output_v1::Event::LogicalSize { width, .. } => output.logical_width = width,
             // For wl_output before version 4.
             zxdg_output_v1::Event::Name { name } => {
@@ -461,3 +552,61 @@ delegate_noop!(State: ExtImageCopyCaptureManagerV1);
 delegate_noop!(State: ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(State: ExtImageCaptureSourceV1);
 delegate_noop!(State: ZwlrScreencopyManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shot(output: &str) -> Shot {
+        Shot {
+            output: output.into(),
+            x: 0,
+            y: 0,
+            scale: 1.0,
+            image: Image {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            },
+        }
+    }
+
+    #[test]
+    fn an_output_that_never_came_doesnt_lose_the_others() {
+        let shots = gather(vec![
+            ("eDP-1".into(), Some(Ok(shot("eDP-1")))),
+            ("HDMI-A-1".into(), None),
+            ("DP-1".into(), Some(Err(Error::Denied))),
+        ]);
+        assert_eq!(shots, Ok(vec![shot("eDP-1")]));
+    }
+
+    #[test]
+    fn an_output_that_never_came_is_a_failure() {
+        let error = gather(vec![("HDMI-A-1".into(), None)]).unwrap_err();
+        assert_eq!(
+            error,
+            Error::Wayland("no picture of HDMI-A-1 came in 3s".into())
+        );
+    }
+
+    #[test]
+    fn with_none_the_most_telling_error_wins() {
+        let wayland = || Error::Wayland("broken".into());
+        let errors = |errors: Vec<Error>| {
+            gather(
+                errors
+                    .into_iter()
+                    .map(|error| (String::new(), Some(Err(error))))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            errors(vec![Error::Unsupported, Error::Denied, wayland()]),
+            Err(Error::Denied)
+        );
+        assert_eq!(errors(vec![Error::Unsupported, wayland()]), Err(wayland()));
+        assert_eq!(errors(vec![Error::Unsupported]), Err(Error::Unsupported));
+        assert!(gather(Vec::new()).is_err());
+    }
+}

@@ -7,8 +7,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# The memfd that shared-memory buffers live in. Already in the build through wayland-backend.
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+# The memfd that shared-memory buffers live in, and polling the connection with a deadline. Already
+# in the build through wayland-backend.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "event"] }
 # Each capture runs on the blocking pool. The bar's runtime, already in the build through iced.
 tokio = { version = "1", default-features = false, features = ["rt"] }
 # Talks to the compositor, on a connection of our own. The same versions as the bar's, so it

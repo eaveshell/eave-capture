@@ -47,6 +47,10 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// A shot of every output, with the pointer in them if `pointer`.
+///
+/// An output that fails, goes away or doesn't come within a few seconds (one that's turned off may
+/// never) is left out, and the rest still come. It's an error only when none does: the most
+/// telling one, [`Error::Denied`] over [`Error::Wayland`] over [`Error::Unsupported`].
 pub async fn outputs(pointer: bool) -> Result<Vec<Shot>, Error> {
     tokio::task::spawn_blocking(move || screencopy::outputs(pointer))
         .await
