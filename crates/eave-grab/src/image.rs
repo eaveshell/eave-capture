@@ -104,7 +104,7 @@ pub fn upright(
     let mut rgba = vec![0; w * h * 4];
     for y in 0..h {
         let row = &bytes[y * stride as usize..][..w * 4];
-        for (x, pixel) in row.chunks_exact(4).enumerate() {
+        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
             let (mut ux, uy) = match turns {
                 0 => (x, y),
                 1 => (h - 1 - y, x),

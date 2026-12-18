@@ -105,11 +105,20 @@ mod tests {
                 shot.image.rgba.len(),
                 (monitor.width * monitor.height * 4) as usize
             );
-            assert!(shot.image.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
             assert!(
                 shot.image
                     .rgba
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == 255)
+            );
+            assert!(
+                shot.image
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|pixel| pixel[..3] != [0, 0, 0])
             );
         }
@@ -127,7 +136,9 @@ mod tests {
         assert!(
             image
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| pixel[..3] != [0, 0, 0])
         );
     }
