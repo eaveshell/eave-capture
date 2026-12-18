@@ -151,6 +151,8 @@ pub async fn start(start: Start) -> Result<Recorder, String> {
     .map_err(std::io::Error::other)
     .flatten()
     .map_err(|error| format!("In {}: {error}", start.dir.display()))?;
+    // Here on the runtime's worker, not in the blocking task above: wf-recorder is interrupted
+    // when the thread that started it exits.
     let recording = Recording::start(&options, start.physical_height, file.clone())
         .map_err(|error| format!("Can't run wf-recorder: {error}"))?;
     Ok(Recorder(Arc::new(Mutex::new(Some(Running {

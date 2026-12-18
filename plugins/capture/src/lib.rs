@@ -147,6 +147,7 @@ pub enum Act {
     ScreenDelayed,
     RecordArea,
     RecordScreen,
+    /// Stops the recording, or calls off a countdown. Offered under the id of what's going on.
     Stop,
 }
 
@@ -261,6 +262,7 @@ impl Widget for Capture {
                     Then::Record(_) => COUNTDOWN,
                 };
                 Item::new(ui::counter((*left).into(), 0..=from.into(), ""))
+                    .on_press(Message::Act(Act::Stop))
             }
             State::Recording { since, .. } => Item::new(ui::row([
                 ui::symbol(DOT).tone(Tone::Critical),
@@ -278,16 +280,30 @@ impl Widget for Capture {
                 .subtitle(subtitle)
                 .keywords(["screenshot", "capture"])
         };
-        // Nothing else can be done until it's stopped.
-        if let State::Recording { .. } = self.state {
-            return vec![
-                act(
-                    "stop",
-                    "Stop recording",
-                    "Save what's been recorded",
+        // While something's going on, the keys that started it stop it, and nothing else can be
+        // done until it's over.
+        let recording = match self.state {
+            State::Idle => None,
+            State::Counting {
+                then: Then::Screenshot,
+                ..
+            } => {
+                return vec![act(
+                    "screen-delayed",
+                    "Cancel screenshot",
+                    "Call off the countdown",
                     Act::Stop,
-                )
-                .keywords(["video", "recording"]),
+                )];
+            }
+            State::Counting { .. } | State::Starting => {
+                Some(("Cancel recording", "Call it off before it starts"))
+            }
+            State::Recording { .. } => Some(("Stop recording", "Save what's been recorded")),
+            _ => return Vec::new(),
+        };
+        if let Some((title, subtitle)) = recording {
+            return vec![
+                act("record-area", title, subtitle, Act::Stop).keywords(["video", "recording"]),
             ];
         }
         let mut actions = vec![
@@ -393,6 +409,12 @@ impl Capture {
                 };
                 match picked {
                     None => Vec::new(),
+                    // Video was turned on in the picker, with nothing to record with.
+                    Some(Picked { video: true, .. }) if !self.recorder => vec![Job::Problem {
+                        kind: Kind::Recording,
+                        summary: RECORD_FAILED,
+                        body: "Recording needs wf-recorder".into(),
+                    }],
                     Some(Picked {
                         video: true,
                         choice,
@@ -1192,6 +1214,25 @@ mod tests {
             .collect()
     }
 
+    /// What `eave action capture <id>` does: the host sends the message of the action with that
+    /// id, if one is offered now. None if it isn't.
+    fn run(capture: &mut Capture, id: &str) -> Option<Vec<Job>> {
+        let action = capture
+            .actions()
+            .into_iter()
+            .find(|action| action.id_str() == Some(id))?;
+        Some(capture.step(action.into_parts().message))
+    }
+
+    /// The titles of the actions offered now.
+    fn titles(capture: &Capture) -> Vec<String> {
+        capture
+            .actions()
+            .iter()
+            .map(|action| action.title().to_owned())
+            .collect()
+    }
+
     #[test]
     fn record_area_picks_with_video_on() {
         for (act, mode) in [
@@ -1292,28 +1333,35 @@ mod tests {
 
     #[test]
     fn record_area_while_recording_stops() {
-        for act in [Act::RecordArea, Act::RecordScreen, Act::Stop] {
-            let recorder = Recorder::default();
-            let mut capture = recording(&recorder);
-            assert_eq!(
-                capture.step(Message::Act(act)),
-                [Job::Stop(recorder.clone())]
-            );
-            assert!(capture.item().into_parts().content.is_none());
-            assert_eq!(capture.step(Message::Act(act)), [], "already stopping");
-            assert_eq!(
-                capture.step(Message::Recorded(Ok("/home/me/a.mp4".into()))),
-                [Job::Notify(
-                    notify::Kind::Recording,
-                    "/home/me/a.mp4".into()
-                )]
-            );
-            assert!(matches!(capture.state, State::Idle));
-        }
+        let recorder = Recorder::default();
+        let mut capture = recording(&recorder);
+        assert_eq!(ids(&capture), ["record-area"]);
+        assert_eq!(titles(&capture), ["Stop recording"]);
+        assert_eq!(run(&mut capture, "record-screen"), None);
+        assert_eq!(
+            run(&mut capture, "record-area"),
+            Some(vec![Job::Stop(recorder.clone())])
+        );
+        assert!(capture.item().into_parts().content.is_none());
+        assert_eq!(run(&mut capture, "record-area"), None, "already stopping");
+        assert_eq!(
+            capture.step(Message::Recorded(Ok("/home/me/a.mp4".into()))),
+            [Job::Notify(
+                notify::Kind::Recording,
+                "/home/me/a.mp4".into()
+            )]
+        );
+        assert!(matches!(capture.state, State::Idle));
+
+        // A press on the item stops it too.
+        let recorder = Recorder::default();
+        let mut capture = recording(&recorder);
+        let press = capture.item().into_parts().on_press.expect("a press");
+        assert_eq!(capture.step(press), [Job::Stop(recorder)]);
 
         // A recording that can't be finished says why.
         let mut capture = recording(&Recorder::default());
-        capture.step(Message::Act(Act::Stop));
+        run(&mut capture, "record-area");
         assert_eq!(
             capture.step(Message::Recorded(Err("wf-recorder failed".into()))),
             [Job::Problem {
@@ -1330,21 +1378,28 @@ mod tests {
     }
 
     #[test]
-    fn stop_while_counting_cancels() {
-        for act in [Act::Stop, Act::RecordArea] {
-            let mut capture = counting("");
-            assert_eq!(capture.step(Message::Act(act)), []);
-            assert!(matches!(capture.state, State::Idle));
-            assert_eq!(counted(&capture), None);
-            assert_eq!(capture.step(Message::Tick), []);
-        }
+    fn record_area_while_counting_cancels() {
+        let mut capture = counting("");
+        assert_eq!(ids(&capture), ["record-area"]);
+        assert_eq!(titles(&capture), ["Cancel recording"]);
+        assert_eq!(run(&mut capture, "record-area"), Some(vec![]));
+        assert!(matches!(capture.state, State::Idle));
+        assert_eq!(counted(&capture), None);
+        assert_eq!(capture.step(Message::Tick), []);
+
+        // So does a press on the countdown.
+        let mut capture = counting("");
+        let press = capture.item().into_parts().on_press.expect("a press");
+        assert_eq!(capture.step(press), []);
+        assert!(matches!(capture.state, State::Idle));
 
         // Stopped after the countdown but before wf-recorder is up: it's stopped as it comes.
         let mut capture = counting("");
         for _ in 0..3 {
             capture.step(Message::Tick);
         }
-        assert_eq!(capture.step(Message::Act(Act::Stop)), []);
+        assert_eq!(titles(&capture), ["Cancel recording"]);
+        assert_eq!(run(&mut capture, "record-area"), Some(vec![]));
         let recorder = Recorder::default();
         assert_eq!(
             capture.step(Message::Started(Ok(recorder.clone()))),
@@ -1405,7 +1460,7 @@ mod tests {
     fn the_item_hides_when_idle() {
         let mut capture = recording(&Recorder::default());
         assert!(capture.item().into_parts().content.is_some());
-        capture.step(Message::Act(Act::Stop));
+        run(&mut capture, "record-area");
         capture.step(Message::Recorded(Ok("/home/me/a.mp4".into())));
         assert!(capture.item().into_parts().content.is_none());
         assert!(self::capture("").item().into_parts().content.is_none());
@@ -1486,12 +1541,63 @@ mod tests {
     }
 
     #[test]
-    fn stop_is_offered_only_while_recording() {
-        assert!(!ids(&capture("")).contains(&"stop".to_owned()));
-        assert!(!ids(&counting("")).contains(&"stop".to_owned()));
+    fn screen_delayed_while_counting_cancels() {
+        let mut capture = capture("delay = 2");
+        run(&mut capture, "screen-delayed");
+        assert_eq!(counted(&capture), Some(2));
+        assert_eq!(ids(&capture), ["screen-delayed"]);
+        assert_eq!(titles(&capture), ["Cancel screenshot"]);
+        assert_eq!(run(&mut capture, "screen-delayed"), Some(vec![]));
+        assert!(matches!(capture.state, State::Idle));
+        assert_eq!(counted(&capture), None);
+        assert_eq!(capture.step(Message::Tick), []);
+
+        // So does a press on the countdown.
+        let mut capture = self::capture("delay = 2");
+        run(&mut capture, "screen-delayed");
+        let press = capture.item().into_parts().on_press.expect("a press");
+        assert_eq!(capture.step(press), []);
+        assert!(matches!(capture.state, State::Idle));
+        assert_eq!(capture.step(Message::Tick), []);
+    }
+
+    #[test]
+    fn nothing_is_offered_while_busy() {
+        // Freezing the outputs.
+        let mut capture = capture("");
+        run(&mut capture, "area");
+        assert_eq!(ids(&capture), Vec::<String>::new());
+        // Picking.
+        let (capture, _) = picking("");
+        assert_eq!(ids(&capture), Vec::<String>::new());
+        // Saving.
+        let mut capture = self::capture("");
+        run(&mut capture, "active-window");
+        assert_eq!(ids(&capture), Vec::<String>::new());
+        // Stopping.
         let mut capture = recording(&Recorder::default());
-        assert_eq!(ids(&capture), ["stop"]);
-        capture.step(Message::Act(Act::Stop));
+        run(&mut capture, "record-area");
+        assert_eq!(ids(&capture), Vec::<String>::new());
+        // And back to all of them.
+        capture.step(Message::Recorded(Ok("/home/me/a.mp4".into())));
+        assert_eq!(ids(&capture).len(), 7);
         assert!(!ids(&capture).contains(&"stop".to_owned()));
+    }
+
+    #[test]
+    fn video_without_wf_recorder_says_so_at_once() {
+        let mut capture = Capture::with(Config::default(), false);
+        capture.step(Message::Act(Act::Area));
+        capture.step(Message::Captured(Ok(shot::frozen(shots()))));
+        assert_eq!(
+            capture.step(record("eDP-1", rect(0.5, 0.5, 1.0, 1.0))),
+            [Job::Problem {
+                kind: notify::Kind::Recording,
+                summary: "Couldn't record the screen",
+                body: "Recording needs wf-recorder".into(),
+            }]
+        );
+        assert!(matches!(capture.state, State::Idle));
+        assert_eq!(counted(&capture), None);
     }
 }
