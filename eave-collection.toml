@@ -1,0 +1,4 @@
+# `widget = "eaveshell/eave-capture"` in eave's config.toml picks the plugin named `capture` here.
+[collection]
+description = "Screenshots and screen recording for eave"
+plugins = ["plugins/capture"]

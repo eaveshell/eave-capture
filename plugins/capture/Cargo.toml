@@ -1,0 +1,36 @@
+[package]
+name = "eave-capture"
+version = "0.1.0"
+description = "Screenshots and screen recording for eave"
+# Compiled into a bar by eave-build, from git.
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Names screenshots after the local time they were taken at. The version and features of eave's
+# clock plugin, so the bar builds one.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# The Widget trait, the item and the picker.
+eave-api.workspace = true
+# Notifications go over the session bus (eave's D-52), on the bar's shared connection.
+eave-dbus.workspace = true
+# Captures, crops, PNG files and the clipboard.
+eave-grab.workspace = true
+# The active window and the focused monitor.
+eave-hyprland.workspace = true
+# The default speakers' monitor or microphone, for a recording's sound. Shared with the volume
+# widget, so a bar that has one already runs its connection.
+eave-pulse.workspace = true
+# The notification server's signals, as a stream. Already in the build through iced.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Reads the widget's config entry.
+serde.workspace = true
+# Encoding and files on the blocking pool, and the commands that open, edit and reveal a file,
+# run without blocking and reaped. The bar's runtime, already in the build through iced.
+tokio = { version = "1", default-features = false, features = ["rt", "process"] }
+
+[dev-dependencies]
+# Parses config entries in tests.
+toml.workspace = true

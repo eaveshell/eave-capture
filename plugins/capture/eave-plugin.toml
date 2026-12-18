@@ -1,0 +1,5 @@
+# Plugin manifest, beside the crate's Cargo.toml.
+[plugin]
+name = "capture"
+description = "Screenshots and screen recording, hidden until something is counted down or recorded"
+api = "0.1"

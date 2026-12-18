@@ -1,0 +1,44 @@
+[package]
+name = "eave-grab"
+version = "0.1.0"
+description = "Screen capture for eave-capture: screenshots and recordings of Wayland outputs"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# hyprland-toplevel-export's flags and the backend its generated code calls. The versions
+# wayland-client builds with.
+bitflags = { version = "2", default-features = false }
+wayland-backend = { version = "0.3", default-features = false }
+# Names files after the local time they were taken at. The version and features of eave's clock
+# plugin, so the bar builds one.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Encodes screenshots. 0.17, the version already in the bar's build.
+png = { version = "0.17", default-features = false }
+# Puts a screenshot on the clipboard, in pure Rust over the Wayland connection (no wl-copy to run).
+wl-clipboard-rs = "0.9"
+# The memfd that shared-memory buffers live in, polling the connection with a deadline, and
+# signalling wf-recorder. Already in the build through wayland-backend.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "event", "process"] }
+# Each capture runs on the blocking pool, and wf-recorder runs as a child process whose stderr is
+# read and waited for with a deadline. The bar's runtime, already in the build through iced.
+tokio = { version = "1", default-features = false, features = ["rt", "process", "io-util", "time"] }
+# Talks to the compositor, on a connection of our own. The same versions as the bar's, so it
+# builds one; the bar picks the backend.
+wayland-client = { version = "0.31", default-features = false }
+# ext-image-copy-capture and its output sources (staging), and xdg-output for where each output
+# sits (unstable).
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"] }
+# wlr-screencopy, for compositors without ext-image-copy-capture, and wlr-foreign-toplevel, which
+# hyprland-toplevel-export refers to.
+wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
+# Generates hyprland-toplevel-export, which captures a window. The version wayland-client 0.31's
+# own protocols are generated with.
+wayland-scanner = { version = "0.31", default-features = false }
+
+[dev-dependencies]
+# The monitors the live test expects a shot of.
+eave-hyprland.workspace = true
+# Runs the live test.
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
