@@ -47,15 +47,18 @@ eave itself: the **picker**, a full-screen selection the host draws.
 - Audio: `none` (default), `mic` (default source) or `system` (the default sink's monitor), one
   source only: that's wf-recorder's limit.
 - 3-2-1 countdown in the item, then a red dot (`Tone::Critical`) and the elapsed time in the
-  item. A click on it, `stop`, or `record-area` again stops it. Then the same notification as a
+  item. A click on it, or `record-area` again, stops it (or cancels it during the countdown). Then the same notification as a
   screenshot, without Edit.
 - No pause in v1. gpu-screen-recorder (pause, mixed audio) is a later second backend.
 
 ## Entry points
 
-Action ids for the dormer and `eave-action capture <id>`: `area`, `window`, `active-window`,
-`screen`, `screen-delayed`, `record-area`, `record-screen`, `stop`. Only what can be done now is
-listed (no `stop` while idle; no recording actions without `wf-recorder`).
+Action ids for the dormer and `eave action capture <id>` (from a Hyprland bind, the event
+`eave-action capture <id>`): `area`, `window`, `active-window`, `screen`, `screen-delayed`,
+`record-area`, `record-screen`. Only what can be done now is listed: no recording actions without
+`wf-recorder`, and while something's going on only the action that ends it. `record-area` toggles:
+during a recording's countdown it's Cancel recording, while recording Stop recording.
+`screen-delayed` during its countdown is Cancel screenshot.
 
 ## Configuration
 

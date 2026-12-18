@@ -22,30 +22,34 @@ max_height = 1080                        # recordings scale down to this; 0 neve
 hardware = false                         # encode with VA-API instead of x264
 ```
 
-Every key is optional; the block shows the
-defaults, and `reveal` and `editor` are off until set. The item is hidden while idle, so it takes
-no room on the bar until something is counted down or recorded.
+Every key is optional and the block shows the defaults. `editor` is off until set; without `reveal`,
+Show in folder asks the file manager over D-Bus (FileManager1's ShowItems). The item is hidden while
+idle, so it takes no room on the bar until something is counted down or recorded.
 
 - **Screenshots:** an area, a window, the active window at once, the screen, or the screen after
-  `delay` seconds, counted down in the item. Window shots are the window itself, so one covered by
-  others comes out whole. They're saved as PNG, named `2026-12-17_14-03-09.png`, and copied to the
-  clipboard, which the bar holds.
+  `delay` seconds, counted down in the item (click it, or run `screen-delayed` again, to cancel).
+  Window shots are the window itself, so one covered by others comes out whole. They're saved as
+  PNG, named `2026-12-17_14-03-09.png`, and copied to the clipboard, which the bar holds.
 - **The picker:** the screen freezes and you choose on the frozen frame, so menus and tooltips stay
   and the picker is never in the shot. `S` drags an area, `W` clicks a window, `C` clicks a screen
   (or Enter). `V` turns video on, `P` shows or hides the pointer. Enter takes the current area or
   screen, Esc cancels.
 - **Recording:** an area or the screen, to mp4. A 3-2-1 countdown in the item, then a red dot and
-  the time recorded. Click the item, run `stop`, or run `record-area` again to stop. `audio` takes
-  no sound, the microphone (the default source) or the system's (the default speakers' monitor);
-  one source only, that's wf-recorder's limit. Recordings never replace an earlier file.
+  the time recorded. Click the item or run `record-area` again to stop it, or to cancel it during
+  the countdown. `audio` takes no sound, the microphone (the default source) or the system's (the
+  default speakers' monitor); one source only, that's wf-recorder's limit. Recordings never replace
+  an earlier file.
 - **The notification:** the file as its picture. Clicking it opens the file (`open`); the actions
   are Edit (only with `editor` set; not on recordings), Show in folder and Delete.
-- **In the dormer:** the same entries, and only the ones that make sense now: no `stop` while idle,
-  no recording without wf-recorder.
+- **In the dormer:** the same entries, and only the ones that make sense now: none without
+  wf-recorder for recording, and while something's going on only the one that ends it: Cancel
+  screenshot (`screen-delayed`) during its countdown, Cancel recording or Stop recording
+  (`record-area`) during a recording's.
 
 ## Actions and keys
 
-Run an action with `eave-action capture <id>`. These go in Hyprland's Lua config:
+Run an action with `eave action capture <id>`. From a Hyprland bind, send eave the event
+`eave-action capture <id>`, in Hyprland's Lua config:
 
 ```lua
 -- screenshots and recording: eave-capture
@@ -60,22 +64,24 @@ hl.bind(mainMod .. " + R", hl.dsp.event("eave-action capture record-area")) -- s
 | `window` | opens the picker on windows: click one |
 | `active-window` | shoots the focused window at once |
 | `screen` | opens the picker on screens: click one |
-| `screen-delayed` | shoots the screen after `delay` seconds |
-| `record-area` | opens the picker with video on; stops a recording that's running |
+| `screen-delayed` | shoots the screen after `delay` seconds; cancels it during the countdown |
+| `record-area` | opens the picker with video on; cancels a recording's countdown, or stops it |
 | `record-screen` | opens the picker on screens with video on |
-| `stop` | stops the recording |
 
 ## Needs
 
 - **Hyprland 0.54 or later** for ext-image-copy-capture. Before that, wlr-screencopy is used.
 - **`wf-recorder`** for recording. Without it the recording actions don't show.
-- **Permissions:** if `ecosystem.enforce_permissions` is on, allow eave's binary to screencopy:
+- **Permissions:** if `ecosystem.enforce_permissions` is on, allow the bar and wf-recorder to
+  screencopy. The first argument is a regex over the binary's path; eave-build installs the bar at
+  `~/.local/bin/eave`:
 
   ```lua
-  hl.permission({ binary = "/usr/bin/eave", type = "screencopy", mode = "allow" })
+  hl.permission(".*/\\.local/bin/eave", "screencopy", "allow")
+  hl.permission("/usr/bin/wf-recorder", "screencopy", "allow")
   ```
 
-  Use the path of the binary your bar runs as.
+  Hyprland applies permission changes only when it starts, not on a reload: restart it.
 
 ## Notes
 
