@@ -105,8 +105,15 @@ impl Dispatch<HyprlandToplevelExportFrameV1, ()> for State {
                     flags.contains(hyprland_toplevel_export_frame_v1::Flags::YInvert)
                 });
             }
-            hyprland_toplevel_export_frame_v1::Event::Ready { .. } => frame.ready(),
-            hyprland_toplevel_export_frame_v1::Event::Failed => frame.fail(Error::Denied),
+            // Either way the frame is over, and the protocol asks us to destroy it.
+            hyprland_toplevel_export_frame_v1::Event::Ready { .. } => {
+                frame.ready();
+                proxy.destroy();
+            }
+            hyprland_toplevel_export_frame_v1::Event::Failed => {
+                frame.fail(Error::Denied);
+                proxy.destroy();
+            }
             _ => {}
         }
     }

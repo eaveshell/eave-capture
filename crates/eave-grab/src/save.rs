@@ -1,6 +1,7 @@
 //! Images to PNG files.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
@@ -45,12 +46,36 @@ pub fn expand(path: &str) -> PathBuf {
     }
 }
 
-/// Writes `bytes` to the file `name` in `dir`, making `dir` if it isn't there, and says where.
+/// Writes `bytes` to a new file `name` in `dir`, making `dir` if it isn't there, and says where.
+/// It never replaces a file: if `name` is taken, the first of `<stem>_2.<extension>`,
+/// `<stem>_3.<extension>`… that isn't.
 pub fn save(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(name);
-    std::fs::write(&path, bytes)?;
-    Ok(path)
+    let stem = Path::new(name)
+        .file_stem()
+        .map_or(name.into(), |stem| stem.to_string_lossy());
+    let extension = Path::new(name)
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    for number in 1.. {
+        let path = match number {
+            1 => dir.join(name),
+            number => dir.join(format!("{stem}_{number}{extension}")),
+        };
+        // create_new, so a file that appears between two saves is still never replaced.
+        let mut file = match File::options().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = file.write_all(bytes) {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        return Ok(path);
+    }
+    unreachable!("some number's name is free")
 }
 
 #[cfg(test)]
@@ -106,5 +131,20 @@ mod tests {
         assert_eq!(path, dir.join("shot.png"));
         assert_eq!(std::fs::read(&path).unwrap(), b"picture");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn a_name_thats_taken_gets_a_number() {
+        let dir = std::env::temp_dir().join(format!("eave-grab-taken-{}", std::process::id()));
+        let name = "2026-12-17_21-05-09.png";
+        let first = save(&dir, name, b"first").unwrap();
+        let second = save(&dir, name, b"second").unwrap();
+        let third = save(&dir, name, b"third").unwrap();
+        assert_eq!(first, dir.join(name));
+        assert_eq!(second, dir.join("2026-12-17_21-05-09_2.png"));
+        assert_eq!(third, dir.join("2026-12-17_21-05-09_3.png"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        assert_eq!(std::fs::read(&third).unwrap(), b"third");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

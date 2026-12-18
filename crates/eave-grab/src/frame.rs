@@ -136,6 +136,12 @@ impl Frame {
             self.image = Some(Err(Error::Unsupported));
             return None;
         };
+        if self.width == 0 || self.height == 0 || self.stride == 0 {
+            self.image = Some(Err(Error::Wayland(
+                "the compositor asked for a buffer with no size".into(),
+            )));
+            return None;
+        }
         match Buffer::new(shm, qh, format, self.width, self.height, self.stride) {
             Ok(buffer) => Some(&self.buffer.insert(buffer).wl),
             Err(error) => {
