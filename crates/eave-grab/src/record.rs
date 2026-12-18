@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal, kill_process, set_parent_process_death_signal};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -108,6 +108,9 @@ const STDERR_TAIL: usize = 2048;
 /// hold it open.
 const STDERR_WAIT: Duration = Duration::from_secs(1);
 
+/// How long wf-recorder gets to finish its file once it's asked to, before it's killed.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
 /// Reads `stderr` to its end and keeps the last [`STDERR_TAIL`] bytes of it.
 async fn tail(mut stderr: impl AsyncReadExt + Unpin) -> String {
     let mut kept = Vec::new();
@@ -124,7 +127,10 @@ async fn tail(mut stderr: impl AsyncReadExt + Unpin) -> String {
 }
 
 impl Recording {
-    /// Starts recording into `file`. Needs a tokio runtime.
+    /// Starts recording into `file`. Needs a tokio runtime, and is to be called on one of its
+    /// workers, never in `spawn_blocking`: wf-recorder is sent SIGINT when the thread that started
+    /// it exits, which is meant to be when the bar does, and a blocking thread exits once it's been
+    /// idle a while.
     pub fn start(options: &Options, physical_height: u32, file: PathBuf) -> io::Result<Self> {
         Self::start_with(Path::new(PROGRAM), options, physical_height, file)
     }
@@ -135,12 +141,21 @@ impl Recording {
         physical_height: u32,
         file: PathBuf,
     ) -> io::Result<Self> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(arguments(options, physical_height, &file))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        // SAFETY: the closure runs in the forked child before exec, and only makes a system call,
+        // which allocates nothing and takes no lock.
+        unsafe {
+            command.pre_exec(|| {
+                // If the bar goes, wf-recorder finishes its file rather than recording on.
+                set_parent_process_death_signal(Some(Signal::INT)).map_err(io::Error::from)
+            });
+        }
+        let mut child = command.spawn()?;
         let stderr = child.stderr.take().expect("stderr is piped");
         Ok(Self {
             child,
@@ -155,27 +170,42 @@ impl Recording {
     }
 
     /// Asks wf-recorder to finish, waits until it has, and gives the file. An error, with what
-    /// wf-recorder said last, if it exited with a failure or left no file.
-    pub async fn stop(mut self) -> io::Result<PathBuf> {
+    /// wf-recorder said last, if it exited with a failure or left no file, or didn't finish within
+    /// [`STOP_WAIT`], when it's killed.
+    pub async fn stop(self) -> io::Result<PathBuf> {
+        self.stop_within(STOP_WAIT).await
+    }
+
+    async fn stop_within(mut self, deadline: Duration) -> io::Result<PathBuf> {
         self.interrupt();
-        let status = self.child.wait().await?;
+        let Ok(status) = tokio::time::timeout(deadline, self.child.wait()).await else {
+            let _ = self.child.kill().await;
+            return Err(self.failure("wf-recorder didn't finish".to_owned()).await);
+        };
+        let status = status?;
+        if status.success() && self.file.exists() {
+            return Ok(self.file.clone());
+        }
+        let message = if status.success() {
+            "wf-recorder finished without a file".to_owned()
+        } else {
+            format!("wf-recorder failed ({status})")
+        };
+        Err(self.failure(message).await)
+    }
+
+    /// An error saying `message`, and what wf-recorder said last.
+    async fn failure(&mut self, message: String) -> io::Error {
         let said = tokio::time::timeout(STDERR_WAIT, &mut self.stderr)
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        if !status.success() || !self.file.exists() {
-            let mut message = if status.success() {
-                "wf-recorder finished without a file".to_owned()
-            } else {
-                format!("wf-recorder failed ({status})")
-            };
-            if !said.is_empty() {
-                message = format!("{message}: {said}");
-            }
-            return Err(io::Error::other(message));
+        if said.is_empty() {
+            io::Error::other(message)
+        } else {
+            io::Error::other(format!("{message}: {said}"))
         }
-        Ok(self.file.clone())
     }
 
     /// SIGINT, if it's still running (`id` is gone once it's been waited for).
@@ -386,6 +416,59 @@ mod tests {
         let done = recording.stop().await.unwrap();
         assert_eq!(done, file);
         assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "finished");
+    }
+
+    #[tokio::test]
+    async fn a_recorder_that_ignores_sigint_is_killed_and_an_error() {
+        let file = scratch("stuck");
+        let program = script(
+            "stuck",
+            &format!(
+                "trap '' INT\necho 'still encoding' >&2\necho recording > '{}'\n\
+                 while :; do sleep 0.05; done",
+                file.display()
+            ),
+        );
+        let recording =
+            Recording::start_with(&program, &options(region()), 480, file.clone()).unwrap();
+        until(&file, "recording").await;
+        let pid = Pid::from_raw(recording.child.id().unwrap() as i32).unwrap();
+        let error = recording
+            .stop_within(Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("wf-recorder didn't finish"), "{message}");
+        assert!(message.contains("still encoding"), "{message}");
+        // Killed, and reaped: there's no such process left.
+        assert!(rustix::process::test_kill_process(pid).is_err());
+    }
+
+    #[test]
+    fn wf_recorder_is_interrupted_when_the_thread_that_started_it_exits() {
+        let file = scratch("orphan");
+        let started = file.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let recording =
+                    Recording::start_with(&fake(), &options(region()), 480, started.clone())
+                        .unwrap();
+                until(&started, "recording").await;
+                // Not dropped: that would interrupt it itself.
+                std::mem::forget(recording);
+            });
+        })
+        .join()
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(until(&file, "finished"));
     }
 
     #[tokio::test]
