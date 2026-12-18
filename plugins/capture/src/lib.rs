@@ -14,7 +14,7 @@ mod shot;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eave_api::pick::{Choice, Mode, Pick, Picked};
 use eave_api::ui::{self, Action, Item, Tone};
@@ -116,10 +116,10 @@ enum State {
     },
     /// Starting wf-recorder, once the countdown has left the bar.
     Starting,
-    /// wf-recorder is recording, for `elapsed` seconds so far.
+    /// wf-recorder is recording, since `since`.
     Recording {
         recorder: Recorder,
-        elapsed: u32,
+        since: Instant,
     },
     /// Waiting for wf-recorder to finish its file. `failed` says what went wrong if it can't.
     Stopping {
@@ -262,9 +262,9 @@ impl Widget for Capture {
                 };
                 Item::new(ui::counter((*left).into(), 0..=from.into(), ""))
             }
-            State::Recording { elapsed, .. } => Item::new(ui::row([
+            State::Recording { since, .. } => Item::new(ui::row([
                 ui::symbol(DOT).tone(Tone::Critical),
-                ui::label(record::elapsed(*elapsed)),
+                ui::label(record::elapsed(since.elapsed().as_secs())),
             ]))
             .on_press(Message::Act(Act::Stop)),
             _ => Item::hidden(),
@@ -442,10 +442,8 @@ impl Capture {
                 }]
             }
             Message::Tick => match &mut self.state {
-                State::Recording { recorder, elapsed } => {
-                    *elapsed += 1;
-                    vec![Job::Check(recorder.clone())]
-                }
+                // The time shown moves on by itself; the tick redraws it.
+                State::Recording { recorder, .. } => vec![Job::Check(recorder.clone())],
                 State::Counting { left, .. } if *left > 1 => {
                     *left -= 1;
                     vec![Job::Nudge(Nudge::Down)]
@@ -463,7 +461,7 @@ impl Capture {
                 (State::Starting, Ok(recorder)) => {
                     self.state = State::Recording {
                         recorder,
-                        elapsed: 0,
+                        since: Instant::now(),
                     };
                     Vec::new()
                 }
@@ -1289,9 +1287,7 @@ mod tests {
         // Once it's started, it's recording.
         let recorder = Recorder::default();
         let capture = recording(&recorder);
-        assert!(
-            matches!(&capture.state, State::Recording { recorder: r, elapsed: 0 } if *r == recorder)
-        );
+        assert!(matches!(&capture.state, State::Recording { recorder: r, .. } if *r == recorder));
     }
 
     #[test]
@@ -1382,11 +1378,13 @@ mod tests {
             text.clone()
         };
         assert_eq!(shown(&capture), "0:00");
+        // A tick only redraws and looks in on wf-recorder: the time is the clock's.
         assert_eq!(capture.step(Message::Tick), [Job::Check(recorder.clone())]);
-        assert_eq!(shown(&capture), "0:01");
-        for _ in 0..64 {
-            capture.step(Message::Tick);
-        }
+        assert_eq!(shown(&capture), "0:00");
+        let State::Recording { since, .. } = &mut capture.state else {
+            panic!("not recording");
+        };
+        *since = since.checked_sub(Duration::from_secs(65)).unwrap();
         assert_eq!(shown(&capture), "1:05");
         assert_eq!(record::elapsed(3600), "60:00");
 
@@ -1431,6 +1429,60 @@ mod tests {
         );
         assert!(matches!(capture.state, State::Idle));
         assert!(capture.item().into_parts().content.is_none());
+    }
+
+    #[test]
+    fn a_window_or_a_sliver_is_not_recorded() {
+        let problem = |body: &str| Job::Problem {
+            kind: notify::Kind::Recording,
+            summary: "Couldn't record the screen",
+            body: body.into(),
+        };
+        let (mut capture, _) = picking("");
+        assert_eq!(
+            capture.step(Message::Picked(Some(Picked {
+                choice: Choice::Window {
+                    address: "0x5d1f2a0".into(),
+                },
+                video: true,
+                pointer: false,
+            }))),
+            [problem(
+                "Recording a window isn't possible yet: pick an area or the screen"
+            )]
+        );
+        assert!(matches!(capture.state, State::Idle));
+
+        // Under half a logical pixel high: nothing left once rounded.
+        let (mut capture, _) = picking("");
+        assert_eq!(
+            capture.step(record("eDP-1", rect(0.0, 1.1, 2.0, 0.3))),
+            [problem("The area is too small to record")]
+        );
+        assert!(matches!(capture.state, State::Idle));
+    }
+
+    #[test]
+    fn the_physical_height_is_the_rounded_regions() {
+        // 1.4 logical pixels round to 1, so 2 pixels at scale 2, not 2.8 → 3.
+        let target = record::target(
+            &shots(),
+            Choice::Area {
+                output: "eDP-1".into(),
+                rect: rect(0.0, 0.0, 2.0, 1.4),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            target.area,
+            Area::Region {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1
+            }
+        );
+        assert_eq!(target.physical_height, 2);
     }
 
     #[test]

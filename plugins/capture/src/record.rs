@@ -1,7 +1,7 @@
 //! Recording the screen: the area picked, as wf-recorder takes it, and wf-recorder started and
 //! stopped off the UI thread.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -16,7 +16,14 @@ use crate::Audio;
 /// A running recording, shared so the messages that carry it stay `Clone`. Empty once it's been
 /// stopped.
 #[derive(Debug, Clone, Default)]
-pub struct Recorder(Arc<Mutex<Option<Recording>>>);
+pub struct Recorder(Arc<Mutex<Option<Running>>>);
+
+#[derive(Debug)]
+struct Running {
+    recording: Recording,
+    /// What it's recording into.
+    file: PathBuf,
+}
 
 /// The same recording, not one like it.
 impl PartialEq for Recorder {
@@ -26,7 +33,7 @@ impl PartialEq for Recorder {
 }
 
 impl Recorder {
-    fn take(&self) -> Option<Recording> {
+    fn take(&self) -> Option<Running> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
@@ -36,28 +43,32 @@ impl Recorder {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
-            .is_some_and(Recording::has_ended)
+            .is_some_and(|running| running.recording.has_ended())
     }
 
     /// Asks wf-recorder to finish and gives the file, or why there's none.
     pub async fn stop(self) -> Result<PathBuf, String> {
         match self.take() {
-            Some(recording) => recording.stop().await.map_err(|error| error.to_string()),
+            Some(running) => (running.recording.stop().await).map_err(|error| error.to_string()),
             None => Err("Nothing was recording".into()),
         }
     }
 
-    /// Stops it and deletes what it recorded.
+    /// Stops it and deletes what it recorded, whether or not wf-recorder finished it well.
     pub async fn discard(self) {
-        let Ok(file) = self.stop().await else {
+        let Some(Running { recording, file }) = self.take() else {
             return;
         };
+        let _ = recording.stop().await;
         let removed = tokio::task::spawn_blocking(move || std::fs::remove_file(&file))
             .await
             .map_err(std::io::Error::other)
             .flatten();
-        if let Err(error) = removed {
-            eprintln!("eave-capture: can't delete the cancelled recording: {error}");
+        match removed {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("eave-capture: can't delete the cancelled recording: {error}");
+            }
+            _ => {}
         }
     }
 }
@@ -74,7 +85,9 @@ pub struct Target {
 pub fn target(shots: &[Shot], choice: Choice) -> Result<Target, String> {
     let output = match &choice {
         Choice::Area { output, .. } | Choice::Screen { output } => output,
-        Choice::Window { .. } => return Err("A window can't be recorded, only an area".into()),
+        Choice::Window { .. } => {
+            return Err("Recording a window isn't possible yet: pick an area or the screen".into());
+        }
     };
     let shot = shots
         .iter()
@@ -86,14 +99,19 @@ pub fn target(shots: &[Shot], choice: Choice) -> Result<Target, String> {
             let top = (shot.y as f32 + rect.y).round();
             let right = (shot.x as f32 + rect.x + rect.width).round();
             let bottom = (shot.y as f32 + rect.y + rect.height).round();
+            let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+            if width == 0 || height == 0 {
+                return Err("The area is too small to record".into());
+            }
             Target {
                 area: Area::Region {
                     x: left as i32,
                     y: top as i32,
-                    width: (right - left) as u32,
-                    height: (bottom - top) as u32,
+                    width,
+                    height,
                 },
-                physical_height: (rect.height * shot.scale).round() as u32,
+                // Of the region wf-recorder gets.
+                physical_height: (height as f32 * shot.scale).round() as u32,
             }
         }
         _ => Target {
@@ -123,18 +141,40 @@ pub async fn start(start: Start) -> Result<Recorder, String> {
     eave_api::time::sleep(start.after).await;
     let mut options = start.options;
     options.audio = device(start.audio).await;
-    let file = start
-        .dir
-        .join(eave_grab::file_name(chrono::Local::now(), "mp4"));
+    let name = eave_grab::file_name(chrono::Local::now(), "mp4");
     let dir = start.dir.clone();
-    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir))
-        .await
-        .map_err(std::io::Error::other)
-        .flatten()
-        .map_err(|error| format!("In {}: {error}", start.dir.display()))?;
-    Recording::start(&options, start.physical_height, file)
-        .map(|recording| Recorder(Arc::new(Mutex::new(Some(recording)))))
-        .map_err(|error| format!("Can't run wf-recorder: {error}"))
+    let file = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        Ok(unused(&dir, &name))
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .flatten()
+    .map_err(|error| format!("In {}: {error}", start.dir.display()))?;
+    let recording = Recording::start(&options, start.physical_height, file.clone())
+        .map_err(|error| format!("Can't run wf-recorder: {error}"))?;
+    Ok(Recorder(Arc::new(Mutex::new(Some(Running {
+        recording,
+        file,
+    })))))
+}
+
+/// The first of `name`, `name_2`, `name_3`… that isn't in `dir` yet: wf-recorder would ask before
+/// writing over one.
+fn unused(dir: &Path, name: &str) -> PathBuf {
+    let name = Path::new(name);
+    let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = name
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    (1..)
+        .map(|number| match number {
+            1 => dir.join(name),
+            number => dir.join(format!("{stem}_{number}{extension}")),
+        })
+        .find(|file| !file.exists())
+        .expect("a free name")
 }
 
 /// The device to record sound from, asked of the audio server once. None without one.
@@ -167,7 +207,7 @@ fn device_of(audio: Audio, devices: &eave_pulse::Audio) -> Option<String> {
 }
 
 /// `seconds` as `m:ss`.
-pub fn elapsed(seconds: u32) -> String {
+pub fn elapsed(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
@@ -181,6 +221,19 @@ mod tests {
         device.name = name.into();
         device.direction = direction;
         device
+    }
+
+    #[test]
+    fn a_recording_never_writes_over_a_file() {
+        let dir = std::env::temp_dir().join(format!("eave-capture-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "2026-12-18_10-00-00.mp4";
+        assert_eq!(unused(&dir, name), dir.join(name));
+        std::fs::write(dir.join(name), b"").unwrap();
+        assert_eq!(unused(&dir, name), dir.join("2026-12-18_10-00-00_2.mp4"));
+        std::fs::write(dir.join("2026-12-18_10-00-00_2.mp4"), b"").unwrap();
+        assert_eq!(unused(&dir, name), dir.join("2026-12-18_10-00-00_3.mp4"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
