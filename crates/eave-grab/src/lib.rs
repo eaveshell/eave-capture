@@ -5,13 +5,17 @@
 
 use std::fmt;
 
+mod clipboard;
 mod frame;
 mod image;
+mod record;
 mod save;
 mod screencopy;
 mod window;
 
+pub use clipboard::copy_png;
 pub use image::{Format, Image, Region, Transform, crop, upright};
+pub use record::{Area, Options, Recording, arguments, available};
 pub use save::{expand, file_name, png, save};
 
 /// What an output showed.

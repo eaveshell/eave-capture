@@ -16,11 +16,13 @@ wayland-backend = { version = "0.3", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Encodes screenshots. 0.17, the version already in the bar's build.
 png = { version = "0.17", default-features = false }
-# The memfd that shared-memory buffers live in, and polling the connection with a deadline. Already
-# in the build through wayland-backend.
-rustix = { version = "1", default-features = false, features = ["std", "fs", "event"] }
-# Each capture runs on the blocking pool. The bar's runtime, already in the build through iced.
-tokio = { version = "1", default-features = false, features = ["rt"] }
+# Puts a screenshot on the clipboard, in pure Rust over the Wayland connection (no wl-copy to run).
+wl-clipboard-rs = "0.9"
+# The memfd that shared-memory buffers live in, polling the connection with a deadline, and signalling wf-recorder.
+# Already in the build through wayland-backend.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "event", "process"] }
+# Each capture runs on the blocking pool, and wf-recorder runs as a child process. The bar's runtime, already in the build through iced.
+tokio = { version = "1", default-features = false, features = ["rt", "process"] }
 # Talks to the compositor, on a connection of our own. The same versions as the bar's, so it
 # builds one; the bar picks the backend.
 wayland-client = { version = "0.31", default-features = false }

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Stands in for wf-recorder in the tests: takes -f FILE like it, says it's recording, and on SIGINT
+# finishes the file and exits 0.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -f) file="$2"; shift ;;
+    esac
+    shift
+done
+sleep 30 &
+sleeper=$!
+trap 'kill $sleeper; echo finished > "$file"; exit 0' INT
+echo recording > "$file"
+wait $sleeper

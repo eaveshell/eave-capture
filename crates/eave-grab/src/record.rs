@@ -1,0 +1,275 @@
+//! Screen recordings, by wf-recorder.
+//!
+//! wf-recorder does the capturing and encoding in a process of its own, so the bar carries no video
+//! code. It finishes its file when it's sent SIGINT.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use rustix::process::{Pid, Signal, kill_process};
+use tokio::process::{Child, Command};
+
+pub(crate) const PROGRAM: &str = "wf-recorder";
+
+/// What to record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Area {
+    /// A whole output, by its connector name, like `eDP-1`.
+    Output(String),
+    /// A part of the screen, in logical pixels across all outputs.
+    Region {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub area: Area,
+    /// Whether the pointer is in the video.
+    pub pointer: bool,
+    /// The audio device to record along, if any.
+    pub audio: Option<String>,
+    pub fps: u32,
+    /// Scales the video down to this height when the area is taller, in pixels. 0 never scales.
+    pub max_height: u32,
+    /// Encodes on the GPU, over VA-API.
+    pub hardware: bool,
+}
+
+/// wf-recorder's arguments for recording `options` into `file`. `physical_height` is the area's
+/// height in pixels, which is what `max_height` is compared against.
+pub fn arguments(options: &Options, physical_height: u32, file: &Path) -> Vec<String> {
+    let mut arguments = Vec::new();
+    match &options.area {
+        Area::Output(name) => arguments.extend(["-o".to_owned(), name.clone()]),
+        Area::Region {
+            x,
+            y,
+            width,
+            height,
+        } => arguments.extend(["-g".to_owned(), format!("{x},{y} {width}x{height}")]),
+    }
+    arguments.extend([
+        "-f".to_owned(),
+        file.to_string_lossy().into_owned(),
+        "-r".to_owned(),
+        options.fps.to_string(),
+    ]);
+    if let Some(device) = &options.audio {
+        arguments.push(format!("--audio={device}"));
+    }
+    if options.hardware {
+        arguments.extend(["-c", "h264_vaapi", "-d", "/dev/dri/renderD128"].map(str::to_owned));
+    } else {
+        arguments
+            .extend(["-c", "libx264", "-p", "preset=ultrafast", "-p", "crf=23"].map(str::to_owned));
+    }
+    if options.max_height > 0 && physical_height > options.max_height {
+        arguments.extend(["-F".to_owned(), format!("scale=-2:{}", options.max_height)]);
+    }
+    arguments
+}
+
+/// Whether `wf-recorder` is on `PATH`. It isn't run.
+pub fn available() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            dir.join(PROGRAM)
+                .metadata()
+                .is_ok_and(|meta| meta.is_file())
+        })
+    })
+}
+
+/// A running wf-recorder. Dropping it asks wf-recorder to finish, without waiting for it.
+#[derive(Debug)]
+pub struct Recording {
+    child: Child,
+    file: PathBuf,
+}
+
+impl Recording {
+    /// Starts recording into `file`. Needs a tokio runtime.
+    pub fn start(options: &Options, physical_height: u32, file: PathBuf) -> io::Result<Self> {
+        Self::start_with(Path::new(PROGRAM), options, physical_height, file)
+    }
+
+    pub(crate) fn start_with(
+        program: &Path,
+        options: &Options,
+        physical_height: u32,
+        file: PathBuf,
+    ) -> io::Result<Self> {
+        let child = Command::new(program)
+            .args(arguments(options, physical_height, &file))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Self { child, file })
+    }
+
+    /// Asks wf-recorder to finish, waits until it has, and gives the file.
+    pub async fn stop(mut self) -> io::Result<PathBuf> {
+        self.interrupt();
+        self.child.wait().await?;
+        if !self.file.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "wf-recorder finished without a file",
+            ));
+        }
+        Ok(self.file.clone())
+    }
+
+    /// SIGINT, if it's still running (`id` is gone once it's been waited for).
+    fn interrupt(&self) {
+        if let Some(pid) = self.child.id().and_then(|id| Pid::from_raw(id as i32)) {
+            let _ = kill_process(pid, Signal::INT);
+        }
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.interrupt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn options(area: Area) -> Options {
+        Options {
+            area,
+            pointer: false,
+            audio: None,
+            fps: 30,
+            max_height: 1080,
+            hardware: false,
+        }
+    }
+
+    fn region() -> Area {
+        Area::Region {
+            x: -100,
+            y: 20,
+            width: 640,
+            height: 480,
+        }
+    }
+
+    fn args(options: &Options, physical_height: u32) -> Vec<String> {
+        arguments(options, physical_height, Path::new("/tmp/a.mp4"))
+    }
+
+    fn has(arguments: &[String], pair: &[&str]) -> bool {
+        arguments.windows(pair.len()).any(|window| window == pair)
+    }
+
+    #[test]
+    fn a_region_records_with_its_geometry() {
+        let arguments = args(&options(region()), 480);
+        assert!(has(&arguments, &["-g", "-100,20 640x480"]));
+        assert!(has(&arguments, &["-f", "/tmp/a.mp4"]));
+        assert!(has(&arguments, &["-r", "30"]));
+        assert!(!arguments.contains(&"-o".to_owned()));
+    }
+
+    #[test]
+    fn an_output_records_by_name() {
+        let arguments = args(&options(Area::Output("eDP-1".into())), 1080);
+        assert!(has(&arguments, &["-o", "eDP-1"]));
+        assert!(!arguments.contains(&"-g".to_owned()));
+    }
+
+    #[test]
+    fn audio_names_its_device() {
+        let mut options = options(region());
+        assert!(!args(&options, 480).iter().any(|a| a.starts_with("--audio")));
+        options.audio = Some("alsa_output.monitor".into());
+        assert!(args(&options, 480).contains(&"--audio=alsa_output.monitor".to_owned()));
+    }
+
+    #[test]
+    fn hardware_uses_vaapi_and_software_x264() {
+        let mut options = options(region());
+        let software = args(&options, 480);
+        assert!(has(
+            &software,
+            &["-c", "libx264", "-p", "preset=ultrafast", "-p", "crf=23"]
+        ));
+        assert!(!software.contains(&"-d".to_owned()));
+        options.hardware = true;
+        let hardware = args(&options, 480);
+        assert!(has(
+            &hardware,
+            &["-c", "h264_vaapi", "-d", "/dev/dri/renderD128"]
+        ));
+        assert!(!hardware.contains(&"libx264".to_owned()));
+    }
+
+    #[test]
+    fn tall_screens_are_scaled_to_max_height_and_short_ones_not() {
+        let options = options(Area::Output("DP-1".into()));
+        assert!(has(&args(&options, 2160), &["-F", "scale=-2:1080"]));
+        assert!(!args(&options, 1080).contains(&"-F".to_owned()));
+        assert!(!args(&options, 720).contains(&"-F".to_owned()));
+    }
+
+    #[test]
+    fn zero_max_height_never_scales() {
+        let mut options = options(Area::Output("DP-1".into()));
+        options.max_height = 0;
+        assert!(!args(&options, 4320).contains(&"-F".to_owned()));
+    }
+
+    fn fake() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-recorder")
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("eave-grab-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("out.mp4")
+    }
+
+    /// Waits for the fake to have started: a SIGINT before it traps would just kill it.
+    async fn until(file: &Path, content: &str) {
+        for _ in 0..200 {
+            if std::fs::read_to_string(file).is_ok_and(|text| text.trim() == content) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{} never said {content}", file.display());
+    }
+
+    #[tokio::test]
+    async fn stop_sends_sigint_and_returns_the_file() {
+        let file = scratch("stop");
+        let recording =
+            Recording::start_with(&fake(), &options(region()), 480, file.clone()).unwrap();
+        until(&file, "recording").await;
+        let done = recording.stop().await.unwrap();
+        assert_eq!(done, file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "finished");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_recording_sends_sigint() {
+        let file = scratch("drop");
+        let recording =
+            Recording::start_with(&fake(), &options(region()), 480, file.clone()).unwrap();
+        until(&file, "recording").await;
+        drop(recording);
+        until(&file, "finished").await;
+    }
+}
