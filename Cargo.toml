@@ -11,6 +11,7 @@ repository = "https://github.com/eaveshell/eave-capture"
 # From crates.io. When eave-build compiles the plugin into a bar, it patches eave-api to the eave
 # it builds, so the host and the plugin share one.
 eave-api = "0.1.11"
+eave-dbus = "0.1.3"
 eave-grab = { path = "crates/eave-grab", version = "0.1.0" }
 eave-hyprland = "0.2"
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
@@ -19,4 +20,5 @@ toml = { version = "0.9", default-features = false, features = ["std", "parse", 
 # local, until the picker (eave D-138) is published
 [patch.crates-io]
 eave-api = { path = "/home/francesco/code/eaveshell/eave/.worktrees/pick/crates/eave-api" }
+eave-dbus = { path = "/home/francesco/code/eaveshell/eave/.worktrees/pick/crates/eave-dbus" }
 eave-hyprland = { path = "/home/francesco/code/eaveshell/eave/.worktrees/pick/crates/eave-hyprland" }
