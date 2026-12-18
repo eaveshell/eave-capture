@@ -1,21 +1,12 @@
 //! Capturing every output into shared-memory buffers: ext-image-copy-capture, or wlr-screencopy
 //! where that's missing. Blocking, on a connection of its own that closes when it returns.
 
-use std::fs::File;
-use std::io;
-use std::os::fd::AsFd;
-use std::os::unix::fs::FileExt;
-use std::time::{Duration, Instant};
-
-use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::fs::MemfdFlags;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::backend::WaylandError;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
@@ -35,12 +26,8 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
 };
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
-use crate::image::{FORMATS, Format, Image, Transform, upright};
+use crate::frame::{DEADLINE, Frame, dispatch, wayland};
 use crate::{Error, Shot};
-
-/// How long the compositor has to send every output, after which the ones still missing count as
-/// failed.
-const DEADLINE: Duration = Duration::from_secs(3);
 
 /// A shot of every output that has a name, `pointer` painting the pointer in: the ones that came,
 /// as [`gather`] says.
@@ -105,41 +92,9 @@ pub(crate) fn outputs(pointer: bool) -> Result<Vec<Shot>, Error> {
             _ => unreachable!("one of them is there"),
         }
     }
-    let deadline = Instant::now() + DEADLINE;
-    while state.outputs.iter().any(Output::waiting) {
-        queue.dispatch_pending(&mut state).map_err(wayland)?;
-        queue.flush().map_err(wayland)?;
-        let Some(guard) = queue.prepare_read() else {
-            continue;
-        };
-        if !state.outputs.iter().any(Output::waiting) {
-            break;
-        }
-        // blocking_dispatch would wait for ever on an output the compositor never sends: poll
-        // the connection ourselves, up to the deadline.
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        let timeout = Timespec {
-            tv_sec: left.as_secs() as _,
-            tv_nsec: left.subsec_nanos() as _,
-        };
-        let mut fds = [PollFd::from_borrowed_fd(
-            guard.connection_fd(),
-            PollFlags::IN,
-        )];
-        match rustix::event::poll(&mut fds, Some(&timeout)) {
-            Ok(0) | Err(rustix::io::Errno::INTR) => {}
-            Ok(_) => match guard.read() {
-                Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => {
-                    result.map_err(wayland)?;
-                }
-            },
-            Err(error) => return Err(wayland(error)),
-        }
-    }
+    dispatch(&mut queue, &mut state, |state| {
+        state.outputs.iter().any(Output::waiting)
+    })?;
 
     gather(
         state
@@ -147,7 +102,7 @@ pub(crate) fn outputs(pointer: bool) -> Result<Vec<Shot>, Error> {
             .into_iter()
             .filter_map(|output| {
                 let name = output.name?;
-                let shot = output.image.map(|image| {
+                let shot = output.frame.image.map(|image| {
                     image.map(|image| {
                         // How many pixels a logical one is, or wl_output's whole number without
                         // xdg-output.
@@ -207,10 +162,6 @@ fn gather(captures: Vec<(String, Option<Result<Shot, Error>>)>) -> Result<Vec<Sh
     }
 }
 
-fn wayland(error: impl std::fmt::Display) -> Error {
-    Error::Wayland(error.to_string())
-}
-
 struct State {
     shm: WlShm,
     outputs: Vec<Output>,
@@ -229,19 +180,7 @@ struct Output {
     logical_width: i32,
     /// wl_output's whole-number scale.
     scale: i32,
-    /// How the compositor turned the pixels: wl_output's, or what the capture says.
-    transform: Transform,
-    /// wlr-screencopy's: the rows come bottom up.
-    y_invert: bool,
-    /// The format to capture in, the first of [`FORMATS`] on offer, and the buffer's size and
-    /// stride.
-    format: Option<Format>,
-    width: u32,
-    height: u32,
-    stride: u32,
-    buffer: Option<Buffer>,
-    /// What came of the capture, once it's over.
-    image: Option<Result<Image, Error>>,
+    frame: Frame,
 }
 
 impl Output {
@@ -254,118 +193,13 @@ impl Output {
             logical_position: false,
             logical_width: 0,
             scale: 1,
-            transform: Transform::Normal,
-            y_invert: false,
-            format: None,
-            width: 0,
-            height: 0,
-            stride: 0,
-            buffer: None,
-            image: None,
+            frame: Frame::new(),
         }
     }
 
     /// Has a name, so a capture, that hasn't come yet.
     fn waiting(&self) -> bool {
-        self.name.is_some() && self.image.is_none()
-    }
-
-    /// Takes `format` if it's one we read and preferred to the one we have.
-    fn offer(&mut self, format: WEnum<Format>) {
-        let rank = |format: Format| FORMATS.iter().position(|&known| known == format);
-        if let WEnum::Value(format) = format
-            && let Some(new) = rank(format)
-            && self.format.and_then(rank).is_none_or(|old| new < old)
-        {
-            self.format = Some(format);
-        }
-    }
-
-    /// A buffer to capture into, as the constraints say.
-    fn buffer(&mut self, shm: &WlShm, qh: &QueueHandle<State>) -> Option<&WlBuffer> {
-        let Some(format) = self.format else {
-            self.image = Some(Err(Error::Unsupported));
-            return None;
-        };
-        match Buffer::new(shm, qh, format, self.width, self.height, self.stride) {
-            Ok(buffer) => Some(&self.buffer.insert(buffer).wl),
-            Err(error) => {
-                self.image = Some(Err(wayland(error)));
-                None
-            }
-        }
-    }
-
-    /// Reads the captured buffer.
-    fn ready(&mut self) {
-        let Some(buffer) = self.buffer.take() else {
-            return;
-        };
-        let mut bytes = vec![0; buffer.size];
-        if let Err(error) = buffer.file.read_exact_at(&mut bytes, 0) {
-            self.image = Some(Err(wayland(error)));
-            return;
-        }
-        buffer.wl.destroy();
-        if self.y_invert {
-            let rows: Vec<&[u8]> = bytes.chunks_exact(self.stride as usize).rev().collect();
-            bytes = rows.concat();
-        }
-        let image = upright(
-            buffer.format,
-            self.transform,
-            self.width,
-            self.height,
-            self.stride,
-            &bytes,
-        );
-        self.image = Some(Ok(image));
-    }
-
-    fn fail(&mut self, error: Error) {
-        if self.image.is_none() {
-            self.image = Some(Err(error));
-        }
-    }
-}
-
-/// A shared-memory buffer, in a memfd we read back.
-struct Buffer {
-    file: File,
-    wl: WlBuffer,
-    format: Format,
-    size: usize,
-}
-
-impl Buffer {
-    fn new(
-        shm: &WlShm,
-        qh: &QueueHandle<State>,
-        format: Format,
-        width: u32,
-        height: u32,
-        stride: u32,
-    ) -> std::io::Result<Self> {
-        let size = stride as usize * height as usize;
-        let file = File::from(rustix::fs::memfd_create("eave-grab", MemfdFlags::CLOEXEC)?);
-        file.set_len(size as u64)?;
-        let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
-        let wl = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            stride as i32,
-            format,
-            qh,
-            (),
-        );
-        pool.destroy();
-        Ok(Self {
-            file,
-            wl,
-            format,
-            size,
-        })
+        self.name.is_some() && self.frame.image.is_none()
     }
 }
 
@@ -387,7 +221,7 @@ impl Dispatch<WlOutput, usize> for State {
                     (output.x, output.y) = (x, y);
                 }
                 if let WEnum::Value(transform) = transform {
-                    output.transform = transform;
+                    output.frame.transform = transform;
                 }
             }
             wl_output::Event::Scale { factor } => output.scale = factor,
@@ -431,7 +265,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, usize> for State {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        let output = &mut state.outputs[index];
+        let output = &mut state.outputs[index].frame;
         match event {
             ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
                 (output.width, output.height, output.stride) = (width, height, width * 4);
@@ -439,7 +273,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, usize> for State {
             ext_image_copy_capture_session_v1::Event::ShmFormat { format } => output.offer(format),
             // Constraints can come again later; the first are the ones we capture with.
             ext_image_copy_capture_session_v1::Event::Done
-                if output.buffer.is_none() && output.image.is_none() =>
+                if !output.copying() && output.image.is_none() =>
             {
                 if let Some(buffer) = output.buffer(&state.shm, qh) {
                     let frame = session.create_frame(qh, index);
@@ -463,7 +297,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, usize> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let output = &mut state.outputs[index];
+        let output = &mut state.outputs[index].frame;
         match event {
             ext_image_copy_capture_frame_v1::Event::Transform {
                 transform: WEnum::Value(transform),
@@ -493,7 +327,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        let output = &mut state.outputs[index];
+        let output = &mut state.outputs[index].frame;
         let copy = match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
                 format,
@@ -501,11 +335,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
                 height,
                 stride,
             } => {
-                let before = output.format;
-                output.offer(format);
-                if output.format != before {
-                    (output.width, output.height, output.stride) = (width, height, stride);
-                }
+                output.shm(format, width, height, stride);
                 // Before version 3 there's no buffer_done: the one buffer event is all.
                 frame.version() < 3
             }
@@ -556,6 +386,7 @@ delegate_noop!(State: ZwlrScreencopyManagerV1);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Image;
 
     fn shot(output: &str) -> Shot {
         Shot {

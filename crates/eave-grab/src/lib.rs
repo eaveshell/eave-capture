@@ -5,10 +5,14 @@
 
 use std::fmt;
 
+mod frame;
 mod image;
+mod save;
 mod screencopy;
+mod window;
 
-pub use image::{Format, Image, Transform, upright};
+pub use image::{Format, Image, Region, Transform, crop, upright};
+pub use save::{expand, file_name, png, save};
 
 /// What an output showed.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +61,18 @@ pub async fn outputs(pointer: bool) -> Result<Vec<Shot>, Error> {
         .map_err(|error| Error::Wayland(error.to_string()))?
 }
 
+/// What the window at `address` shows, with the pointer in it if `pointer`: Hyprland only.
+/// `address` is Hyprland's, like `0x5d1f2a0`.
+///
+/// When there's no window at `address`, Hyprland says nothing: it's an [`Error::Wayland`] after
+/// a few seconds.
+pub async fn window(address: &str, pointer: bool) -> Result<Image, Error> {
+    let address = address.to_owned();
+    tokio::task::spawn_blocking(move || window::window(&address, pointer))
+        .await
+        .map_err(|error| Error::Wayland(error.to_string()))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +109,37 @@ mod tests {
                     .any(|pixel| pixel[..3] != [0, 0, 0])
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "captures the active window of the session it runs in"]
+    async fn captures_the_active_window() {
+        let active: eave_hyprland::types::Client =
+            eave_hyprland::query("activewindow").await.unwrap();
+        let image = window(&active.address, false).await.unwrap();
+        eprintln!("{}: {image:?}", active.address);
+        assert!(image.width > 0 && image.height > 0);
+        assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
+        assert!(
+            image
+                .rgba
+                .chunks_exact(4)
+                .any(|pixel| pixel[..3] != [0, 0, 0])
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "captures the screens of the session it runs in"]
+    async fn encodes_a_live_shot() {
+        let shot = outputs(false).await.unwrap().remove(0);
+        let start = std::time::Instant::now();
+        let bytes = png(&shot.image);
+        eprintln!(
+            "{:?} as PNG in {:?}: {} KiB",
+            shot.image,
+            start.elapsed(),
+            bytes.len() / 1024
+        );
+        assert!(!bytes.is_empty());
     }
 }
