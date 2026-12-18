@@ -6,9 +6,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 
 pub(crate) const PROGRAM: &str = "wf-recorder";
 
@@ -29,9 +32,7 @@ pub enum Area {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub area: Area,
-    /// Whether the pointer is in the video.
-    pub pointer: bool,
-    /// The audio device to record along, if any.
+    /// The audio device to record along, if any. Empty is none.
     pub audio: Option<String>,
     pub fps: u32,
     /// Scales the video down to this height when the area is taller, in pixels. 0 never scales.
@@ -59,7 +60,7 @@ pub fn arguments(options: &Options, physical_height: u32, file: &Path) -> Vec<St
         "-r".to_owned(),
         options.fps.to_string(),
     ]);
-    if let Some(device) = &options.audio {
+    if let Some(device) = options.audio.as_ref().filter(|device| !device.is_empty()) {
         arguments.push(format!("--audio={device}"));
     }
     if options.hardware {
@@ -69,7 +70,13 @@ pub fn arguments(options: &Options, physical_height: u32, file: &Path) -> Vec<St
             .extend(["-c", "libx264", "-p", "preset=ultrafast", "-p", "crf=23"].map(str::to_owned));
     }
     if options.max_height > 0 && physical_height > options.max_height {
-        arguments.extend(["-F".to_owned(), format!("scale=-2:{}", options.max_height)]);
+        // The VA-API encoder takes frames on the GPU, which only a VA-API filter can scale.
+        let filter = if options.hardware {
+            format!("scale_vaapi=w=-2:h={}:format=nv12", options.max_height)
+        } else {
+            format!("scale=-2:{}", options.max_height)
+        };
+        arguments.extend(["-F".to_owned(), filter]);
     }
     arguments
 }
@@ -90,6 +97,30 @@ pub fn available() -> bool {
 pub struct Recording {
     child: Child,
     file: PathBuf,
+    /// The end of what wf-recorder said on stderr, once it closes it.
+    stderr: JoinHandle<String>,
+}
+
+/// How much of wf-recorder's stderr is kept for an error: the end of it.
+const STDERR_TAIL: usize = 2048;
+
+/// How long to wait for stderr to close after wf-recorder has exited: something it started may
+/// hold it open.
+const STDERR_WAIT: Duration = Duration::from_secs(1);
+
+/// Reads `stderr` to its end and keeps the last [`STDERR_TAIL`] bytes of it.
+async fn tail(mut stderr: impl AsyncReadExt + Unpin) -> String {
+    let mut kept = Vec::new();
+    let mut chunk = [0; 1024];
+    while let Ok(read) = stderr.read(&mut chunk).await
+        && read > 0
+    {
+        kept.extend_from_slice(&chunk[..read]);
+        if kept.len() > STDERR_TAIL {
+            kept.drain(..kept.len() - STDERR_TAIL);
+        }
+    }
+    String::from_utf8_lossy(&kept).trim().to_owned()
 }
 
 impl Recording {
@@ -104,24 +135,45 @@ impl Recording {
         physical_height: u32,
         file: PathBuf,
     ) -> io::Result<Self> {
-        let child = Command::new(program)
+        let mut child = Command::new(program)
             .args(arguments(options, physical_height, &file))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
-        Ok(Self { child, file })
+        let stderr = child.stderr.take().expect("stderr is piped");
+        Ok(Self {
+            child,
+            file,
+            stderr: tokio::spawn(tail(stderr)),
+        })
     }
 
-    /// Asks wf-recorder to finish, waits until it has, and gives the file.
+    /// Whether wf-recorder has exited on its own, which it does when it can't record. Doesn't wait.
+    pub fn has_ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Asks wf-recorder to finish, waits until it has, and gives the file. An error, with what
+    /// wf-recorder said last, if it exited with a failure or left no file.
     pub async fn stop(mut self) -> io::Result<PathBuf> {
         self.interrupt();
-        self.child.wait().await?;
-        if !self.file.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "wf-recorder finished without a file",
-            ));
+        let status = self.child.wait().await?;
+        let said = tokio::time::timeout(STDERR_WAIT, &mut self.stderr)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if !status.success() || !self.file.exists() {
+            let mut message = if status.success() {
+                "wf-recorder finished without a file".to_owned()
+            } else {
+                format!("wf-recorder failed ({status})")
+            };
+            if !said.is_empty() {
+                message = format!("{message}: {said}");
+            }
+            return Err(io::Error::other(message));
         }
         Ok(self.file.clone())
     }
@@ -149,7 +201,6 @@ mod tests {
     fn options(area: Area) -> Options {
         Options {
             area,
-            pointer: false,
             audio: None,
             fps: 30,
             max_height: 1080,
@@ -235,6 +286,15 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-recorder")
     }
 
+    /// A recorder script of the test's own, that doesn't wait for SIGINT.
+    fn script(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch(name).with_file_name("recorder");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("eave-grab-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -250,6 +310,68 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("{} never said {content}", file.display());
+    }
+
+    #[test]
+    fn hardware_scales_with_a_vaapi_filter() {
+        let mut options = options(Area::Output("DP-1".into()));
+        options.hardware = true;
+        assert!(has(
+            &args(&options, 2160),
+            &["-F", "scale_vaapi=w=-2:h=1080:format=nv12"]
+        ));
+        assert!(!args(&options, 1080).contains(&"-F".to_owned()));
+    }
+
+    #[test]
+    fn an_empty_audio_device_is_no_audio() {
+        let mut options = options(region());
+        options.audio = Some(String::new());
+        assert!(!args(&options, 480).iter().any(|a| a.starts_with("--audio")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_recorder_is_an_error_with_what_it_said() {
+        let program = script("fail", "echo 'no such output' >&2\nexit 1");
+        let file = scratch("fail");
+        let recording = Recording::start_with(&program, &options(region()), 480, file).unwrap();
+        let error = recording.stop().await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("no such output"), "{message}");
+        assert!(message.contains("exit status: 1"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_recorder_that_wrote_nothing_is_an_error() {
+        let program = script("empty", "exit 0");
+        let file = scratch("empty");
+        let _ = std::fs::remove_file(&file);
+        let recording = Recording::start_with(&program, &options(region()), 480, file).unwrap();
+        assert!(recording.stop().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_recorder_that_exited_on_its_own_has_ended() {
+        let program = script("ends", "exit 1");
+        let mut recording =
+            Recording::start_with(&program, &options(region()), 480, scratch("ends")).unwrap();
+        for _ in 0..200 {
+            if recording.has_ended() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("never ended");
+    }
+
+    #[tokio::test]
+    async fn a_running_recorder_has_not_ended() {
+        let file = scratch("running");
+        let mut recording =
+            Recording::start_with(&fake(), &options(region()), 480, file.clone()).unwrap();
+        until(&file, "recording").await;
+        assert!(!recording.has_ended());
+        recording.stop().await.unwrap();
     }
 
     #[tokio::test]
