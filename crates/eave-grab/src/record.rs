@@ -334,7 +334,10 @@ mod tests {
     async fn a_failed_recorder_is_an_error_with_what_it_said() {
         let program = script("fail", "echo 'no such output' >&2\nexit 1");
         let file = scratch("fail");
-        let recording = Recording::start_with(&program, &options(region()), 480, file).unwrap();
+        let mut recording = Recording::start_with(&program, &options(region()), 480, file).unwrap();
+        while !recording.has_ended() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let error = recording.stop().await.unwrap_err();
         let message = error.to_string();
         assert!(message.contains("no such output"), "{message}");
