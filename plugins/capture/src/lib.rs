@@ -184,6 +184,10 @@ enum Job {
     },
 }
 
+/// How long the delayed shot waits once its countdown is gone from the bar, for the island to fold
+/// back before the screen is shot.
+const SETTLE: Duration = Duration::from_millis(300);
+
 const CAPTURE_FAILED: &str = "Couldn't take a screenshot";
 const SAVE_FAILED: &str = "Couldn't save the screenshot";
 
@@ -365,7 +369,7 @@ impl Capture {
                     return vec![Job::Nudge(Nudge::Down)];
                 }
                 match then {
-                    Then::Screenshot => self.shoot_focused(),
+                    Then::Screenshot => self.shoot_focused(SETTLE),
                 }
             }
             Message::Notified(id, file) => {
@@ -397,7 +401,8 @@ impl Capture {
                 vec![Job::Shoot(Source::ActiveWindow { pointer })]
             }
             Act::ScreenDelayed => match self.delay() {
-                0 => self.shoot_focused(),
+                // Nothing was counted on the bar, so nothing to wait for.
+                0 => self.shoot_focused(Duration::ZERO),
                 left => {
                     self.state = State::Counting {
                         left,
@@ -410,10 +415,11 @@ impl Capture {
         }
     }
 
-    fn shoot_focused(&mut self) -> Vec<Job> {
+    fn shoot_focused(&mut self, after: Duration) -> Vec<Job> {
         self.state = State::Saving;
         vec![Job::Shoot(Source::FocusedOutput {
             pointer: self.config.pointer,
+            after,
         })]
     }
 
@@ -786,7 +792,10 @@ mod tests {
         assert_eq!(counter(&capture), Some(1));
         assert_eq!(
             capture.step(Message::Tick),
-            [Job::Shoot(Source::FocusedOutput { pointer: false })]
+            [Job::Shoot(Source::FocusedOutput {
+                pointer: false,
+                after: SETTLE
+            })]
         );
         assert_eq!(counter(&capture), None);
         assert!(matches!(capture.state, State::Saving));
@@ -795,7 +804,10 @@ mod tests {
         let mut capture = self::capture("delay = 0");
         assert_eq!(
             capture.step(Message::Act(Act::ScreenDelayed)),
-            [Job::Shoot(Source::FocusedOutput { pointer: false })]
+            [Job::Shoot(Source::FocusedOutput {
+                pointer: false,
+                after: Duration::ZERO
+            })]
         );
     }
 

@@ -7,9 +7,12 @@ use eave_api::Task;
 
 /// `template` as a program and its arguments, the file in place of each `{}`. A shell runs it, so
 /// the template can be any command line, and the file goes in as one argument (`"$1"`), so no name
-/// is taken apart or run.
+/// is taken apart or run. A `{}` the template already quotes (`"{}"`, `'{}'`) is taken whole.
 pub fn command(template: &str, file: &Path) -> (String, Vec<String>) {
-    let script = template.replace("{}", "\"$1\"");
+    let script = template
+        .replace("\"{}\"", "{}")
+        .replace("'{}'", "{}")
+        .replace("{}", "\"$1\"");
     let file = file.to_string_lossy().into_owned();
     ("sh".into(), vec!["-c".into(), script, "sh".into(), file])
 }
@@ -89,13 +92,20 @@ mod tests {
             ]
         );
 
-        // The shell hands the file over whole, as it is.
-        let (program, arguments) = command("printf %s {}", file);
-        let output = std::process::Command::new(program)
-            .args(&arguments)
-            .output()
-            .unwrap();
-        assert_eq!(output.stdout, file.as_os_str().as_encoded_bytes());
+        // The shell hands the file over whole, as it is, however the template quotes it.
+        for template in ["printf %s {}", "printf %s \"{}\"", "printf %s '{}'"] {
+            let (program, arguments) = command(template, file);
+            assert_eq!(arguments[1], "printf %s \"$1\"", "{template}");
+            let output = std::process::Command::new(program)
+                .args(&arguments)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.stdout,
+                file.as_os_str().as_encoded_bytes(),
+                "{template}"
+            );
+        }
     }
 
     #[test]

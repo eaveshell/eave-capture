@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use eave_api::pick::{Frame, Rect};
 use eave_api::ui::Pixels;
@@ -79,8 +80,8 @@ pub enum Source {
     Window { address: String, pointer: bool },
     /// The window with focus, shot now.
     ActiveWindow { pointer: bool },
-    /// The output with focus, shot now.
-    FocusedOutput { pointer: bool },
+    /// The output with focus, shot once `after` has gone by.
+    FocusedOutput { pointer: bool, after: Duration },
 }
 
 /// Why there's no screenshot.
@@ -173,7 +174,8 @@ async fn take(source: Source) -> Result<Taken, Failed> {
                     .map_err(failed)?,
             )
         }
-        Source::FocusedOutput { pointer } => {
+        Source::FocusedOutput { pointer, after } => {
+            eave_api::time::sleep(after).await;
             let monitors: Vec<eave_hyprland::types::Monitor> =
                 eave_hyprland::query("monitors").await.map_err(hyprland)?;
             let shots = eave_grab::outputs(pointer).await.map_err(failed)?;
