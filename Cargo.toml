@@ -14,6 +14,7 @@ eave-api = "0.1.11"
 eave-dbus = "0.1.3"
 eave-grab = { path = "crates/eave-grab", version = "0.1.0" }
 eave-hyprland = "0.2"
+eave-pulse = "0.1.1"
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 
@@ -22,3 +23,4 @@ toml = { version = "0.9", default-features = false, features = ["std", "parse", 
 eave-api = { path = "/home/francesco/code/eaveshell/eave/.worktrees/pick/crates/eave-api" }
 eave-dbus = { path = "/home/francesco/code/eaveshell/eave/.worktrees/pick/crates/eave-dbus" }
 eave-hyprland = { path = "/home/francesco/code/eaveshell/eave/.worktrees/pick/crates/eave-hyprland" }
+eave-pulse = { path = "/home/francesco/code/eaveshell/eave/.worktrees/pick/crates/eave-pulse" }

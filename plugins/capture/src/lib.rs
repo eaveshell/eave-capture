@@ -3,11 +3,13 @@
 //!
 //! A screenshot freezes every output, asks the host's picker over the frozen frames, cuts the
 //! pick out of them (or shoots the window picked), then saves it, copies it and says so in a
-//! notification. `update` only decides: it returns [`Job`]s, which [`Capture::run`] turns into
-//! the tasks that do the work.
+//! notification. A recording is picked the same way with video on, counts down in the item, then
+//! runs wf-recorder until it's stopped, showing the time it's been going. `update` only decides:
+//! it returns [`Job`]s, which [`Capture::run`] turns into the tasks that do the work.
 
 mod command;
 mod notify;
+mod record;
 mod shot;
 
 use std::collections::HashMap;
@@ -15,12 +17,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use eave_api::pick::{Choice, Mode, Pick, Picked};
-use eave_api::ui::{self, Action, Item};
+use eave_api::ui::{self, Action, Item, Tone};
 use eave_api::{Effect, Nudge, Registry, Subscription, Task, Widget};
-use eave_grab::Error;
+use eave_grab::{Error, Options};
 use serde::Deserialize;
 
 use command::command;
+use notify::Kind;
+use record::{Recorder, Target};
 use shot::{Failed, Frozen, Source};
 
 pub fn register(registry: &mut Registry) {
@@ -110,17 +114,27 @@ enum State {
         left: u32,
         then: Then,
     },
-    #[expect(dead_code, reason = "recording comes with the recorder")]
-    Recording,
+    /// Starting wf-recorder, once the countdown has left the bar.
+    Starting,
+    /// wf-recorder is recording, for `elapsed` seconds so far.
+    Recording {
+        recorder: Recorder,
+        elapsed: u32,
+    },
+    /// Waiting for wf-recorder to finish its file. `failed` says what went wrong if it can't.
+    Stopping {
+        failed: &'static str,
+    },
     /// Taking, saving and copying the screenshot.
     Saving,
 }
 
 /// What comes after a countdown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Then {
     /// A shot of the focused screen.
     Screenshot,
+    Record(Target),
 }
 
 /// What can be asked of the widget, from the dormer or `eave action capture <id>`.
@@ -144,8 +158,14 @@ pub enum Message {
     Picked(Option<Picked>),
     /// The screenshot, saved there.
     Saved(Result<PathBuf, Failed>),
-    /// A second of a countdown went by.
+    /// A second of a countdown or a recording went by.
     Tick,
+    /// wf-recorder is running, or why it isn't.
+    Started(Result<Recorder, String>),
+    /// wf-recorder exited without being asked to.
+    Ended,
+    /// The recording, finished and saved there, or why it isn't.
+    Recorded(Result<PathBuf, String>),
     /// The notification that says the file was saved is up, with this id.
     Notified(u32, PathBuf),
     Signal(notify::Signal),
@@ -165,10 +185,19 @@ enum Job {
     },
     /// Take a screenshot, save it and copy it.
     Shoot(Source),
-    /// Say this screenshot was saved.
-    Notify(PathBuf),
+    /// Start recording.
+    Start(record::Start),
+    /// See whether wf-recorder is still running.
+    Check(Recorder),
+    /// Stop recording and keep the file.
+    Stop(Recorder),
+    /// Stop recording and delete the file.
+    Discard(Recorder),
+    /// Say this file was saved.
+    Notify(Kind, PathBuf),
     /// Say what went wrong.
     Problem {
+        kind: Kind,
         summary: &'static str,
         body: String,
     },
@@ -188,8 +217,16 @@ enum Job {
 /// back before the screen is shot.
 const SETTLE: Duration = Duration::from_millis(300);
 
+/// Seconds a recording counts down.
+const COUNTDOWN: u32 = 3;
+
 const CAPTURE_FAILED: &str = "Couldn't take a screenshot";
 const SAVE_FAILED: &str = "Couldn't save the screenshot";
+const RECORD_FAILED: &str = "Couldn't record the screen";
+const RECORDING_SAVE_FAILED: &str = "Couldn't save the recording";
+
+/// The dot in front of a recording's time.
+const DOT: &[u8] = include_bytes!("../assets/dot.svg");
 
 impl Widget for Capture {
     type Config = Config;
@@ -208,7 +245,7 @@ impl Widget for Capture {
     fn subscription(&self) -> Subscription<Message> {
         let signals = Subscription::run(notify::signals).map(Message::Signal);
         match self.state {
-            State::Counting { .. } => Subscription::batch([
+            State::Counting { .. } | State::Recording { .. } => Subscription::batch([
                 signals,
                 eave_api::time::every(Duration::from_secs(1)).map(|_| Message::Tick),
             ]),
@@ -217,10 +254,19 @@ impl Widget for Capture {
     }
 
     fn item(&self) -> Item<Message> {
-        match self.state {
-            State::Counting { left, .. } => {
-                Item::new(ui::counter(left.into(), 0..=self.delay().into(), ""))
+        match &self.state {
+            State::Counting { left, then } => {
+                let from = match then {
+                    Then::Screenshot => self.delay(),
+                    Then::Record(_) => COUNTDOWN,
+                };
+                Item::new(ui::counter((*left).into(), 0..=from.into(), ""))
             }
+            State::Recording { elapsed, .. } => Item::new(ui::row([
+                ui::symbol(DOT).tone(Tone::Critical),
+                ui::label(record::elapsed(*elapsed)),
+            ]))
+            .on_press(Message::Act(Act::Stop)),
             _ => Item::hidden(),
         }
     }
@@ -232,6 +278,18 @@ impl Widget for Capture {
                 .subtitle(subtitle)
                 .keywords(["screenshot", "capture"])
         };
+        // Nothing else can be done until it's stopped.
+        if let State::Recording { .. } = self.state {
+            return vec![
+                act(
+                    "stop",
+                    "Stop recording",
+                    "Save what's been recorded",
+                    Act::Stop,
+                )
+                .keywords(["video", "recording"]),
+            ];
+        }
         let mut actions = vec![
             act(
                 "area",
@@ -316,8 +374,13 @@ impl Capture {
                     }
                     Err(error) => {
                         self.state = State::Idle;
+                        let (kind, summary) = match video {
+                            false => (Kind::Screenshot, CAPTURE_FAILED),
+                            true => (Kind::Recording, RECORD_FAILED),
+                        };
                         vec![Job::Problem {
-                            summary: CAPTURE_FAILED,
+                            kind,
+                            summary,
                             body: error.to_string(),
                         }]
                     }
@@ -330,8 +393,24 @@ impl Capture {
                 };
                 match picked {
                     None => Vec::new(),
-                    // Recording isn't here yet: the pick is dropped.
-                    Some(Picked { video: true, .. }) => Vec::new(),
+                    Some(Picked {
+                        video: true,
+                        choice,
+                        ..
+                    }) => match record::target(&frozen.shots, choice) {
+                        Ok(target) => {
+                            self.state = State::Counting {
+                                left: COUNTDOWN,
+                                then: Then::Record(target),
+                            };
+                            Vec::new()
+                        }
+                        Err(why) => vec![Job::Problem {
+                            kind: Kind::Recording,
+                            summary: RECORD_FAILED,
+                            body: why,
+                        }],
+                    },
                     Some(picked) => {
                         self.state = State::Saving;
                         vec![Job::Shoot(self.source(frozen, picked))]
@@ -343,8 +422,9 @@ impl Capture {
                     self.state = State::Idle;
                 }
                 vec![match saved {
-                    Ok(file) => Job::Notify(file),
+                    Ok(file) => Job::Notify(Kind::Screenshot, file),
                     Err(Failed::Capture(why)) => Job::Problem {
+                        kind: Kind::Screenshot,
                         summary: CAPTURE_FAILED,
                         body: why,
                     },
@@ -354,23 +434,68 @@ impl Capture {
                             body.push_str("\nIt's on the clipboard.");
                         }
                         Job::Problem {
+                            kind: Kind::Screenshot,
                             summary: SAVE_FAILED,
                             body,
                         }
                     }
                 }]
             }
-            Message::Tick => {
-                let State::Counting { left, then } = &mut self.state else {
-                    return Vec::new();
+            Message::Tick => match &mut self.state {
+                State::Recording { recorder, elapsed } => {
+                    *elapsed += 1;
+                    vec![Job::Check(recorder.clone())]
+                }
+                State::Counting { left, .. } if *left > 1 => {
+                    *left -= 1;
+                    vec![Job::Nudge(Nudge::Down)]
+                }
+                State::Counting { .. } => match std::mem::replace(&mut self.state, State::Idle) {
+                    State::Counting {
+                        then: Then::Record(target),
+                        ..
+                    } => self.start(target),
+                    _ => self.shoot_focused(SETTLE),
+                },
+                _ => Vec::new(),
+            },
+            Message::Started(started) => match (&self.state, started) {
+                (State::Starting, Ok(recorder)) => {
+                    self.state = State::Recording {
+                        recorder,
+                        elapsed: 0,
+                    };
+                    Vec::new()
+                }
+                // Stopped before it was up.
+                (_, Ok(recorder)) => vec![Job::Discard(recorder)],
+                (State::Starting, Err(why)) => {
+                    self.state = State::Idle;
+                    vec![Job::Problem {
+                        kind: Kind::Recording,
+                        summary: RECORD_FAILED,
+                        body: why,
+                    }]
+                }
+                (_, Err(_)) => Vec::new(),
+            },
+            Message::Ended => self.stop(RECORD_FAILED),
+            Message::Recorded(recorded) => {
+                let failed = match self.state {
+                    State::Stopping { failed } => {
+                        self.state = State::Idle;
+                        failed
+                    }
+                    _ => RECORDING_SAVE_FAILED,
                 };
-                *left = left.saturating_sub(1);
-                if *left > 0 {
-                    return vec![Job::Nudge(Nudge::Down)];
-                }
-                match then {
-                    Then::Screenshot => self.shoot_focused(SETTLE),
-                }
+                vec![match recorded {
+                    Ok(file) => Job::Notify(Kind::Recording, file),
+                    Err(why) => Job::Problem {
+                        kind: Kind::Recording,
+                        summary: failed,
+                        body: why,
+                    },
+                }]
             }
             Message::Notified(id, file) => {
                 self.notified.insert(id, file);
@@ -381,9 +506,29 @@ impl Capture {
     }
 
     fn act(&mut self, act: Act) -> Vec<Job> {
-        // One at a time.
-        if !matches!(self.state, State::Idle) {
-            return Vec::new();
+        // The same keys that start a recording stop it, or call it off before it's begun.
+        let recording = matches!(act, Act::RecordArea | Act::RecordScreen | Act::Stop);
+        let cancels = match self.state {
+            State::Counting {
+                then: Then::Screenshot,
+                ..
+            } => act == Act::Stop,
+            State::Counting {
+                then: Then::Record(_),
+                ..
+            }
+            | State::Starting => recording,
+            _ => false,
+        };
+        match self.state {
+            State::Idle => {}
+            State::Recording { .. } if recording => return self.stop(RECORDING_SAVE_FAILED),
+            _ if cancels => {
+                self.state = State::Idle;
+                return Vec::new();
+            }
+            // One at a time.
+            _ => return Vec::new(),
         }
         let pointer = self.config.pointer;
         let mut freeze = |mode, video| {
@@ -413,6 +558,35 @@ impl Capture {
             },
             Act::Stop => Vec::new(),
         }
+    }
+
+    /// Starts recording `target`, once the countdown has left the bar.
+    fn start(&mut self, target: Target) -> Vec<Job> {
+        self.state = State::Starting;
+        let config = &self.config;
+        vec![Job::Start(record::Start {
+            options: Options {
+                area: target.area,
+                audio: None,
+                fps: config.fps,
+                max_height: config.max_height,
+                hardware: config.hardware,
+            },
+            physical_height: target.physical_height,
+            audio: config.audio,
+            dir: eave_grab::expand(&config.recordings_dir),
+            after: SETTLE,
+        })]
+    }
+
+    /// Stops the recording, saying `failed` if there's no file.
+    fn stop(&mut self, failed: &'static str) -> Vec<Job> {
+        let State::Recording { recorder, .. } = &self.state else {
+            return Vec::new();
+        };
+        let job = Job::Stop(recorder.clone());
+        self.state = State::Stopping { failed };
+        vec![job]
     }
 
     fn shoot_focused(&mut self, after: Duration) -> Vec<Job> {
@@ -504,10 +678,19 @@ impl Capture {
                     Message::Saved,
                 )
             }
-            Job::Notify(file) => {
+            Job::Start(start) => Task::perform(record::start(start), Message::Started),
+            Job::Check(recorder) => {
+                if !recorder.has_ended() {
+                    return effect;
+                }
+                Task::done(Message::Ended)
+            }
+            Job::Stop(recorder) => Task::perform(recorder.stop(), Message::Recorded),
+            Job::Discard(recorder) => Task::future(recorder.discard()).discard(),
+            Job::Notify(kind, file) => {
                 let editor = self.config.editor.is_some();
                 Task::future(async move {
-                    match notify::send(notify::Kind::Screenshot, &file, editor).await {
+                    match notify::send(kind, &file, editor).await {
                         Ok(id) => Some(Message::Notified(id, file)),
                         Err(error) => {
                             eprintln!("eave-capture: can't show a notification: {error}");
@@ -517,9 +700,12 @@ impl Capture {
                 })
                 .and_then(Task::done)
             }
-            Job::Problem { summary, body } => Task::future(async move {
-                if let Err(error) = notify::problem(notify::Kind::Screenshot, summary, &body).await
-                {
+            Job::Problem {
+                kind,
+                summary,
+                body,
+            } => Task::future(async move {
+                if let Err(error) = notify::problem(kind, summary, &body).await {
                     eprintln!("eave-capture: {summary} ({body}), and can't say so: {error}");
                 }
             })
@@ -533,7 +719,7 @@ impl Capture {
                     .map_err(std::io::Error::other)
                     .flatten();
                 if let Err(error) = removed {
-                    eprintln!("eave-capture: can't delete the screenshot: {error}");
+                    eprintln!("eave-capture: can't delete the file: {error}");
                 }
                 if let Err(error) = notify::close(id).await {
                     eprintln!("eave-capture: can't close a notification: {error}");
@@ -549,8 +735,8 @@ impl Capture {
 mod tests {
     use super::*;
     use eave_api::pick::{Choice, Rect};
-    use eave_api::ui::{Kind, Node};
-    use eave_grab::{Image, Region, Shot};
+    use eave_api::ui::{Kind, Node, Tone};
+    use eave_grab::{Area, Image, Region, Shot};
     use std::sync::Arc;
 
     #[test]
@@ -818,6 +1004,7 @@ mod tests {
         assert_eq!(
             capture.step(Message::Captured(Err(Error::Denied))),
             [Job::Problem {
+                kind: notify::Kind::Screenshot,
                 summary: "Couldn't take a screenshot",
                 body: Error::Denied.to_string(),
             }]
@@ -830,6 +1017,7 @@ mod tests {
                 "No window has focus".into()
             )))),
             [Job::Problem {
+                kind: notify::Kind::Screenshot,
                 summary: "Couldn't take a screenshot",
                 body: "No window has focus".into(),
             }]
@@ -846,7 +1034,7 @@ mod tests {
             why: "Permission denied (os error 13)".into(),
             copied: true,
         })));
-        let [Job::Problem { summary, body }] = jobs.as_slice() else {
+        let [Job::Problem { summary, body, .. }] = jobs.as_slice() else {
             panic!("{jobs:?}");
         };
         assert_eq!(*summary, "Couldn't save the screenshot");
@@ -862,7 +1050,10 @@ mod tests {
         capture.step(Message::Act(Act::ActiveWindow));
         assert_eq!(
             capture.step(Message::Saved(Ok("/home/me/a.png".into()))),
-            [Job::Notify("/home/me/a.png".into())]
+            [Job::Notify(
+                notify::Kind::Screenshot,
+                "/home/me/a.png".into()
+            )]
         );
         assert!(matches!(capture.state, State::Idle));
     }
@@ -948,5 +1139,307 @@ mod tests {
         );
         capture.step(Message::Signal(notify::Signal::Closed(7)));
         assert_eq!(capture.step(action("folder")), [], "closed");
+    }
+
+    /// A pick on `output` of `rect`, with video on.
+    fn record(output: &str, rect: Rect) -> Message {
+        Message::Picked(Some(Picked {
+            choice: Choice::Area {
+                output: output.into(),
+                rect,
+            },
+            video: true,
+            pointer: false,
+        }))
+    }
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// A capture counting down to record the middle of the scale-2 output.
+    fn counting(config: &str) -> Capture {
+        let (mut capture, _) = picking(config);
+        assert_eq!(capture.step(record("eDP-1", rect(0.5, 0.5, 1.0, 1.0))), []);
+        capture
+    }
+
+    /// A capture recording, with `recorder`.
+    fn recording(recorder: &Recorder) -> Capture {
+        let mut capture = counting("");
+        for _ in 0..3 {
+            capture.step(Message::Tick);
+        }
+        assert_eq!(capture.step(Message::Started(Ok(recorder.clone()))), []);
+        capture
+    }
+
+    fn counted(capture: &Capture) -> Option<i64> {
+        match capture.item().into_parts().content.map(Node::into_kind) {
+            Some(Kind::Counter { value, .. }) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn ids(capture: &Capture) -> Vec<String> {
+        capture
+            .actions()
+            .iter()
+            .map(|action| action.id_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn record_area_picks_with_video_on() {
+        for (act, mode) in [
+            (Act::RecordArea, Mode::Area),
+            (Act::RecordScreen, Mode::Screen),
+        ] {
+            let mut capture = capture("pointer = true");
+            assert_eq!(
+                capture.step(Message::Act(act)),
+                [Job::Freeze { pointer: true }]
+            );
+            let mut effect = capture.update(Message::Captured(Ok(shot::frozen(shots()))));
+            let pick = effect.take_pick().expect("a pick");
+            assert_eq!(pick.mode(), mode);
+            assert!(pick.is_video());
+        }
+    }
+
+    #[test]
+    fn a_pick_with_video_counts_down_then_records() {
+        let mut capture = counting(r#"audio = "mic""#);
+        assert_eq!(counted(&capture), Some(3));
+        assert_eq!(capture.step(Message::Tick), [Job::Nudge(Nudge::Down)]);
+        assert_eq!(counted(&capture), Some(2));
+        assert_eq!(capture.step(Message::Tick), [Job::Nudge(Nudge::Down)]);
+        assert_eq!(counted(&capture), Some(1));
+        assert_eq!(
+            capture.step(Message::Tick),
+            [Job::Start(record::Start {
+                options: Options {
+                    // The output is at 0,0: the middle of its 2×2 logical pixels.
+                    area: Area::Region {
+                        x: 1,
+                        y: 1,
+                        width: 1,
+                        height: 1,
+                    },
+                    audio: None,
+                    fps: 30,
+                    max_height: 1080,
+                    hardware: false,
+                },
+                // At scale 2.
+                physical_height: 2,
+                audio: Audio::Mic,
+                dir: eave_grab::expand("~/Videos/Screencasts"),
+                after: SETTLE,
+            })]
+        );
+        assert_eq!(counted(&capture), None);
+
+        // Somewhere else on the screen: the output's place is added, the edges rounded.
+        let (mut capture, _) = picking("fps = 60");
+        capture.step(record("HDMI-A-1", rect(0.4, 0.0, 1.4, 1.6)));
+        for _ in 0..2 {
+            capture.step(Message::Tick);
+        }
+        let jobs = capture.step(Message::Tick);
+        let [Job::Start(start)] = jobs.as_slice() else {
+            panic!("{jobs:?}");
+        };
+        assert_eq!(
+            start.options.area,
+            Area::Region {
+                x: 2,
+                y: 0,
+                width: 2,
+                height: 2
+            }
+        );
+        assert_eq!(start.physical_height, 2);
+        assert_eq!(start.options.fps, 60);
+
+        // A whole screen is recorded by name, as high as its picture.
+        let (mut capture, _) = picking("");
+        capture.step(Message::Picked(Some(Picked {
+            choice: Choice::Screen {
+                output: "eDP-1".into(),
+            },
+            video: true,
+            pointer: false,
+        })));
+        for _ in 0..2 {
+            capture.step(Message::Tick);
+        }
+        let jobs = capture.step(Message::Tick);
+        let [Job::Start(start)] = jobs.as_slice() else {
+            panic!("{jobs:?}");
+        };
+        assert_eq!(start.options.area, Area::Output("eDP-1".into()));
+        assert_eq!(start.physical_height, 4);
+
+        // Once it's started, it's recording.
+        let recorder = Recorder::default();
+        let capture = recording(&recorder);
+        assert!(
+            matches!(&capture.state, State::Recording { recorder: r, elapsed: 0 } if *r == recorder)
+        );
+    }
+
+    #[test]
+    fn record_area_while_recording_stops() {
+        for act in [Act::RecordArea, Act::RecordScreen, Act::Stop] {
+            let recorder = Recorder::default();
+            let mut capture = recording(&recorder);
+            assert_eq!(
+                capture.step(Message::Act(act)),
+                [Job::Stop(recorder.clone())]
+            );
+            assert!(capture.item().into_parts().content.is_none());
+            assert_eq!(capture.step(Message::Act(act)), [], "already stopping");
+            assert_eq!(
+                capture.step(Message::Recorded(Ok("/home/me/a.mp4".into()))),
+                [Job::Notify(
+                    notify::Kind::Recording,
+                    "/home/me/a.mp4".into()
+                )]
+            );
+            assert!(matches!(capture.state, State::Idle));
+        }
+
+        // A recording that can't be finished says why.
+        let mut capture = recording(&Recorder::default());
+        capture.step(Message::Act(Act::Stop));
+        assert_eq!(
+            capture.step(Message::Recorded(Err("wf-recorder failed".into()))),
+            [Job::Problem {
+                kind: notify::Kind::Recording,
+                summary: "Couldn't save the recording",
+                body: "wf-recorder failed".into(),
+            }]
+        );
+
+        // Screenshots wait until it's done.
+        let mut capture = recording(&Recorder::default());
+        assert_eq!(capture.step(Message::Act(Act::Area)), []);
+        assert!(matches!(capture.state, State::Recording { .. }));
+    }
+
+    #[test]
+    fn stop_while_counting_cancels() {
+        for act in [Act::Stop, Act::RecordArea] {
+            let mut capture = counting("");
+            assert_eq!(capture.step(Message::Act(act)), []);
+            assert!(matches!(capture.state, State::Idle));
+            assert_eq!(counted(&capture), None);
+            assert_eq!(capture.step(Message::Tick), []);
+        }
+
+        // Stopped after the countdown but before wf-recorder is up: it's stopped as it comes.
+        let mut capture = counting("");
+        for _ in 0..3 {
+            capture.step(Message::Tick);
+        }
+        assert_eq!(capture.step(Message::Act(Act::Stop)), []);
+        let recorder = Recorder::default();
+        assert_eq!(
+            capture.step(Message::Started(Ok(recorder.clone()))),
+            [Job::Discard(recorder)]
+        );
+        assert!(matches!(capture.state, State::Idle));
+    }
+
+    #[test]
+    fn the_item_shows_the_elapsed_time() {
+        let recorder = Recorder::default();
+        let mut capture = recording(&recorder);
+        let shown = |capture: &Capture| {
+            let parts = capture.item().into_parts();
+            assert!(matches!(parts.on_press, Some(Message::Act(Act::Stop))));
+            let Some(Kind::Row(children)) = parts.content.map(Node::into_kind) else {
+                panic!("not a row");
+            };
+            let kinds: Vec<_> = children.into_iter().map(Node::into_kind).collect();
+            let [
+                Kind::Image {
+                    tint: true,
+                    tone: Some(Tone::Critical),
+                    ..
+                },
+                Kind::Label { text, .. },
+            ] = kinds.as_slice()
+            else {
+                panic!("not a dot and a time");
+            };
+            text.clone()
+        };
+        assert_eq!(shown(&capture), "0:00");
+        assert_eq!(capture.step(Message::Tick), [Job::Check(recorder.clone())]);
+        assert_eq!(shown(&capture), "0:01");
+        for _ in 0..64 {
+            capture.step(Message::Tick);
+        }
+        assert_eq!(shown(&capture), "1:05");
+        assert_eq!(record::elapsed(3600), "60:00");
+
+        // wf-recorder ended on its own: whatever it said goes in a notification.
+        assert_eq!(capture.step(Message::Ended), [Job::Stop(recorder)]);
+        assert!(capture.item().into_parts().content.is_none());
+        assert_eq!(
+            capture.step(Message::Recorded(Err("no output".into()))),
+            [Job::Problem {
+                kind: notify::Kind::Recording,
+                summary: "Couldn't record the screen",
+                body: "no output".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_item_hides_when_idle() {
+        let mut capture = recording(&Recorder::default());
+        assert!(capture.item().into_parts().content.is_some());
+        capture.step(Message::Act(Act::Stop));
+        capture.step(Message::Recorded(Ok("/home/me/a.mp4".into())));
+        assert!(capture.item().into_parts().content.is_none());
+        assert!(self::capture("").item().into_parts().content.is_none());
+    }
+
+    #[test]
+    fn a_recorder_that_fails_to_start_notifies_and_hides() {
+        let mut capture = counting("");
+        for _ in 0..3 {
+            capture.step(Message::Tick);
+        }
+        assert_eq!(
+            capture.step(Message::Started(Err(
+                "No such file or directory (os error 2)".into()
+            ))),
+            [Job::Problem {
+                kind: notify::Kind::Recording,
+                summary: "Couldn't record the screen",
+                body: "No such file or directory (os error 2)".into(),
+            }]
+        );
+        assert!(matches!(capture.state, State::Idle));
+        assert!(capture.item().into_parts().content.is_none());
+    }
+
+    #[test]
+    fn stop_is_offered_only_while_recording() {
+        assert!(!ids(&capture("")).contains(&"stop".to_owned()));
+        assert!(!ids(&counting("")).contains(&"stop".to_owned()));
+        let mut capture = recording(&Recorder::default());
+        assert_eq!(ids(&capture), ["stop"]);
+        capture.step(Message::Act(Act::Stop));
+        assert!(!ids(&capture).contains(&"stop".to_owned()));
     }
 }

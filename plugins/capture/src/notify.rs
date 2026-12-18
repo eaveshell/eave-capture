@@ -17,7 +17,6 @@ const PATH: &str = "/org/freedesktop/Notifications";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Screenshot,
-    #[expect(dead_code, reason = "recordings come with the recorder")]
     Recording,
 }
 

@@ -20,6 +20,9 @@ eave-dbus.workspace = true
 eave-grab.workspace = true
 # The active window and the focused monitor.
 eave-hyprland.workspace = true
+# The default speakers' monitor or microphone, for a recording's sound. Shared with the volume
+# widget, so a bar that has one already runs its connection.
+eave-pulse.workspace = true
 # The notification server's signals, as a stream. Already in the build through iced.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Reads the widget's config entry.
