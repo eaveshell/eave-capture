@@ -105,9 +105,6 @@ hl.bind(mainMod .. " + R", hl.dsp.event("eave-action capture record-area")) -- s
 
 ## Building
 
-The crate patches eave to a local checkout (`[patch.crates-io]` in Cargo.toml) until eave's picker
-(D-138) is published.
-
 ```fish
 cargo test --workspace
 ```
